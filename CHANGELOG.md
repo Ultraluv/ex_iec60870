@@ -8,7 +8,7 @@
 - `SECURITY.md` and GitHub Actions CI workflow (`.github/workflows/ci.yml`).
 
 ### Fixed
-- Reset `next_fcb: true` on both `FC=0` (`Reset Remote Link`) transmit paths in `IEC60870.CS101.LinkLayer.Balanced`.
+- Reset `next_fcb: true` on both `FC=0` (`Reset Remote Link`) transmit paths in CS101 balanced link layer (`LinkLayer.Balanced`).
 
 ### Changed
 - Updated dependencies (`telemetry` to `1.4.3`, `ex_doc` to `~> 0.40` / `0.40.5`, optional `circuits_uart` hint to `~> 1.7`).
@@ -17,7 +17,7 @@
 
 ### Added
 - Support `initiate_link: :after_remote_reset` for master-first bidirectional link reset in CS101 balanced mode.
-- Runtime `set_initiate_link/2` API on `IEC60870.CS101.Master`, `IEC60870.CS101.Slave`, and `IEC60870.CS101.LinkLayer.Balanced`.
+- Runtime `set_initiate_link/2` API on `IEC60870.CS101.Master`, `IEC60870.CS101.Slave`, and CS101 balanced link layer (`LinkLayer.Balanced`).
 
 ## 0.1.3
 
