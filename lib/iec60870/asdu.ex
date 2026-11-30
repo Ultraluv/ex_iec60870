@@ -203,51 +203,56 @@ defmodule IEC60870.ASDU do
       {:error, :header_too_short}
     else
       <<type_code::8, vsq::8, after_vsq::binary>> = bin
-      is_sequence = (vsq &&& 0x80) != 0
-      num_elements = vsq &&& 0x7F
 
-      {cot_byte, oa, after_cot} =
-        case params.size_of_cot do
-          1 ->
-            <<c::8, r::binary>> = after_vsq
-            {c, -1, r}
+      if type_code == 0 do
+        {:error, :invalid_type_id}
+      else
+        is_sequence = (vsq &&& 0x80) != 0
+        num_elements = vsq &&& 0x7F
 
-          2 ->
-            <<c::8, o::8, r::binary>> = after_vsq
-            {c, o, r}
+        {cot_byte, oa, after_cot} =
+          case params.size_of_cot do
+            1 ->
+              <<c::8, r::binary>> = after_vsq
+              {c, -1, r}
+
+            2 ->
+              <<c::8, o::8, r::binary>> = after_vsq
+              {c, o, r}
+          end
+
+        {ca, payload} =
+          case params.size_of_ca do
+            1 ->
+              <<ca_val::8, r::binary>> = after_cot
+              {ca_val, r}
+
+            2 ->
+              <<ca_val::little-unsigned-16, r::binary>> = after_cot
+              {ca_val, r}
+          end
+
+        is_test = (cot_byte &&& 0x80) != 0
+        is_negative = (cot_byte &&& 0x40) != 0
+        cot = COT.to_atom(cot_byte &&& 0x3F)
+        type_id = TypeID.to_atom(type_code)
+
+        with :ok <- validate_vsq_payload(type_code, is_sequence, num_elements, payload, params),
+             {:ok, objects} <-
+               decode_elements(type_id, is_sequence, num_elements, payload, params) do
+          {:ok,
+           %__MODULE__{
+             type_id: type_id,
+             is_sequence: is_sequence,
+             cot: cot,
+             is_test: is_test,
+             is_negative: is_negative,
+             oa: oa,
+             ca: ca,
+             objects: objects,
+             raw_payload: payload
+           }}
         end
-
-      {ca, payload} =
-        case params.size_of_ca do
-          1 ->
-            <<ca_val::8, r::binary>> = after_cot
-            {ca_val, r}
-
-          2 ->
-            <<ca_val::little-unsigned-16, r::binary>> = after_cot
-            {ca_val, r}
-        end
-
-      is_test = (cot_byte &&& 0x80) != 0
-      is_negative = (cot_byte &&& 0x40) != 0
-      cot = COT.to_atom(cot_byte &&& 0x3F)
-      type_id = TypeID.to_atom(type_code)
-
-      with :ok <- validate_vsq_payload(type_code, is_sequence, num_elements, payload, params),
-           {:ok, objects} <-
-             decode_elements(type_id, is_sequence, num_elements, payload, params) do
-        {:ok,
-         %__MODULE__{
-           type_id: type_id,
-           is_sequence: is_sequence,
-           cot: cot,
-           is_test: is_test,
-           is_negative: is_negative,
-           oa: oa,
-           ca: ca,
-           objects: objects,
-           raw_payload: payload
-         }}
       end
     end
   end

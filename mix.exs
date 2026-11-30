@@ -4,7 +4,7 @@ defmodule ExIEC60870.MixProject do
   def project do
     [
       app: :ex_iec60870,
-      version: "0.1.5",
+      version: "0.1.6",
       elixir: "~> 1.14",
       start_permanent: Mix.env() == :prod,
       description:
@@ -18,7 +18,7 @@ defmodule ExIEC60870.MixProject do
       homepage_url: "https://github.com/Ultraluv/ex_iec60870",
       docs: [
         main: "IEC60870",
-        extras: ["README.md"],
+        extras: ["README.md", "CHANGELOG.md"],
         groups_for_modules: [
           "Core & Application Layer": [
             IEC60870,
@@ -147,9 +147,11 @@ defmodule ExIEC60870.MixProject do
       name: "ex_iec60870",
       licenses: ["Apache-2.0"],
       links: %{
-        "GitHub" => "https://github.com/Ultraluv/ex_iec60870"
+        "GitHub" => "https://github.com/Ultraluv/ex_iec60870",
+        "Changelog" => "https://github.com/Ultraluv/ex_iec60870/blob/main/CHANGELOG.md"
       },
-      files: ~w(lib examples mix.exs README.md LICENSE .formatter.exs)
+      files:
+        ~w(lib examples demos fuzz mix.exs README.md CHANGELOG.md SECURITY.md LICENSE .formatter.exs)
     ]
   end
 end

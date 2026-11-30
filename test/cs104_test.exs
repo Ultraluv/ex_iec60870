@@ -344,7 +344,11 @@ defmodule IEC60870.CS104Test do
     assert {:error, :unknown_group} = Slave.enqueue_asdu_to_group(slave, 99, asdu_a)
 
     assert {:error, :unknown_group} =
-             Slave.enqueue_asdu_to_group(slave, RedundancyGroup.new("Other", ["10.0.0.1"]), asdu_a)
+             Slave.enqueue_asdu_to_group(
+               slave,
+               RedundancyGroup.new("Other", ["10.0.0.1"]),
+               asdu_a
+             )
 
     :gen_tcp.close(sock_a)
     :gen_tcp.close(sock_b)
