@@ -21,11 +21,32 @@ defmodule IEC60870.Telemetry do
 
   ### Connection & Link Events:
   - `[:iec60870, :cs104, :connection_event]`
-    - Measurements: `%{system_time: integer()}`
-    - Metadata: `%{pid: pid(), peer: tuple() | nil, event: atom()}`
+    - Measurements: `%{system_time: integer()}` (plus `duration: integer()` in `:native` monotonic units on connect, `unacked_count: non_neg_integer()` on close)
+    - Metadata: `%{protocol: :cs104, role: :client | :server, pid: pid() | nil, peer: tuple() | nil, event: atom(), stage: atom(), result: :ok | :error | :pending, reason: term(), previous_state: atom(), state: atom(), procedure: :startdt | :stopdt, timer: :t1 | :t3}`
   - `[:iec60870, :cs101, :link_state]`
-    - Measurements: `%{system_time: integer()}`
-    - Metadata: `%{pid: pid(), address: integer(), link_state: atom()}`
+    - Measurements: `%{system_time: integer(), retry_count: non_neg_integer()}`
+    - Metadata: `%{protocol: :cs101, role: :master | :slave, pid: pid(), address: integer(), previous_state: atom(), link_state: atom(), reason: atom() | nil}`
+  ### Transport, Frame Send & Decode Diagnostics:
+  - `[:iec60870, :cs101, :transport]`
+    - Measurements: `%{system_time: integer()}` (plus `duration: integer()` on open, `byte_size: non_neg_integer()` on I/O error)
+    - Metadata: `%{protocol: :cs101, transport: module() | :uart, stage: :open | :close | :attach | :io_error, result: :ok | :error, reason: term()}`
+  - `[:iec60870, :cs104, :frame_send]` & `[:iec60870, :cs101, :frame_send]`
+    - Measurements: `%{duration: integer(), byte_count: non_neg_integer()}`
+    - Metadata: `%{protocol: :cs104 | :cs101, role: atom(), direction: :sent, pid: pid(), frame_type: atom(), result: :ok | :error, reason: term()}`
+  - `[:iec60870, :cs104, :decode_error]` & `[:iec60870, :cs101, :decode_error]`
+    - Measurements: `%{count: 1, byte_count: non_neg_integer()}`
+    - Metadata: `%{protocol: :cs104 | :cs101, role: atom(), direction: :received, pid: pid(), stage: :frame_decode | :asdu_decode, reason: term()}`
+
+  ### Window, Timer & Queue Diagnostics:
+  - `[:iec60870, :cs104, :window]`
+    - Measurements: `%{unacked_count: non_neg_integer(), window_limit: pos_integer()}` (plus `released_count` on recovery)
+    - Metadata: `%{protocol: :cs104, role: :client | :server, pid: pid(), peer: tuple() | nil, event: :window_full | :window_recovered | :window_rejected}`
+  - `[:iec60870, :cs104, :timer]` & `[:iec60870, :cs101, :timer]`
+    - Measurements: `%{system_time: integer()}` (plus `retry_count` on CS101)
+    - Metadata: `%{protocol: :cs104 | :cs101, role: atom(), pid: pid(), timer: atom(), reason: term(), action: atom()}`
+  - `[:iec60870, :cs104, :queue]` & `[:iec60870, :cs101, :queue]`
+    - Measurements: `%{queue_size: non_neg_integer()}` (plus `dropped_count: 1` on overflow)
+    - Metadata: `%{protocol: :cs104 | :cs101, role: atom(), queue: atom(), event: :overflow_drop | :queue_full}`
 
   ### File Transfer Events:
   - `[:iec60870, :file_service, :transfer]`

@@ -256,27 +256,52 @@ defmodule IEC60870.CS101.Transport.UART do
   """
   def open(port_name, opts \\ []) do
     uart_mod = Module.concat([Circuits, UART])
+    start_mono = System.monotonic_time()
 
-    if Code.ensure_loaded?(uart_mod) do
-      {:ok, pid} = apply(uart_mod, :start_link, [])
-      speed = Keyword.get(opts, :speed, 9600)
-      parity = Keyword.get(opts, :parity, :even)
+    res =
+      if Code.ensure_loaded?(uart_mod) do
+        {:ok, pid} = apply(uart_mod, :start_link, [])
+        speed = Keyword.get(opts, :speed, 9600)
+        parity = Keyword.get(opts, :parity, :even)
 
-      uart_opts = [
-        speed: speed,
-        data_bits: 8,
-        stop_bits: 1,
-        parity: parity,
-        active: true
-      ]
+        uart_opts = [
+          speed: speed,
+          data_bits: 8,
+          stop_bits: 1,
+          parity: parity,
+          active: true
+        ]
 
-      case apply(uart_mod, :open, [pid, port_name, uart_opts]) do
-        :ok -> {:ok, {__MODULE__, pid}}
-        {:error, _} = err -> err
+        case apply(uart_mod, :open, [pid, port_name, uart_opts]) do
+          :ok -> {:ok, {__MODULE__, pid}}
+          {:error, _} = err -> err
+        end
+      else
+        {:error, :circuits_uart_not_available}
       end
-    else
-      {:error, :circuits_uart_not_available}
-    end
+
+    duration = System.monotonic_time() - start_mono
+
+    {result, reason} =
+      case res do
+        {:ok, _} -> {:ok, nil}
+        {:error, r} -> {:error, r}
+      end
+
+    IEC60870.Telemetry.execute(
+      [:iec60870, :cs101, :transport],
+      %{system_time: System.system_time(), duration: duration},
+      %{
+        protocol: :cs101,
+        transport: :uart,
+        port_name: port_name,
+        stage: :open,
+        result: result,
+        reason: reason
+      }
+    )
+
+    res
   end
 
   @impl true
@@ -293,6 +318,18 @@ defmodule IEC60870.CS101.Transport.UART do
       _ = apply(uart_mod, :close, [uart_pid])
       _ = apply(uart_mod, :stop, [uart_pid])
     end
+
+    IEC60870.Telemetry.execute(
+      [:iec60870, :cs101, :transport],
+      %{system_time: System.system_time()},
+      %{
+        protocol: :cs101,
+        transport: :uart,
+        stage: :close,
+        result: :ok,
+        reason: nil
+      }
+    )
 
     :ok
   end

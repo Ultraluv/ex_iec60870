@@ -22,7 +22,7 @@ A pure Elixir implementation of IEC 60870-5-101 and IEC 60870-5-104 (Master & Sl
 - **Bidirectional File Transfer**:
   - `IEC60870.FileService.Server` & `IEC60870.FileService.Client` supporting directory query, file upload, download, and log query (`F_SC_NB_1`).
 - **Telemetry & Observability**:
-  - Out-of-the-box telemetry events via `IEC60870.Telemetry` (`raw_message`, `asdu`, `connection_event`, `link_state`, `file_service`).
+  - Comprehensive structured `:telemetry` events via `IEC60870.Telemetry`: `connection_event` (connect duration, STARTDT/STOPDT transitions, close reasons & unacked counts), `link_state` (`previous_state`, `reason`, `retry_count`), `transport`, `frame_send`, `decode_error`, `window`, `timer`, `queue`, `raw_message`, `asdu`, and `file_service`.
 
 ## Installation
 
@@ -31,24 +31,27 @@ Add `ex_iec60870` to your `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ex_iec60870, "~> 0.1.0"}
+    {:ex_iec60870, "~> 0.1.7"}
   ]
 end
 ```
 
-## Examples
+## Examples & Demos
 
-Just like `lib60870-C`, runnable standalone examples covering all modes are located in the `examples/` directory:
+Just like `lib60870-C`, runnable standalone examples covering all modes are located in `examples/` and `demos/`:
 
 | Directory | Script | Description |
 | :--- | :--- | :--- |
+| `demos` | `substation_demo.exs` | End-to-end CS104 RTU + HMI + `:telemetry` observability demo |
 | `examples/cs104_server` | `server_example.exs` | Standard CS104 Server with General Interrogation, Time Sync, Control & Spontaneous events |
 | `examples/cs104_client` | `client_example.exs` | Standard CS104 Client connecting, sending STARTDT, Interrogation, Clock Sync, Single Command |
 | `examples/cs104_redundancy_server` | `redundancy_server_example.exs` | Multi-Redundancy Groups Server with independent queues and client IP matching |
+| `examples/cs104_multi_group_routing` | `multi_group_example.exs` | Per-redundancy-group targeted ASDU routing via `Slave.enqueue_asdu_to_group/3` |
 | `examples/cs104_server_files` | `server_files_example.exs` | CS104 Server with File Transfer Service attached |
 | `examples/cs101_slave` | `slave_example.exs` | CS101 Unbalanced Slave responding to polling and commands |
 | `examples/cs101_master_unbalanced` | `master_example.exs` | CS101 Unbalanced Master polling multiple slaves over shared bus |
 | `examples/cs101_master_balanced` | `master_example.exs` | CS101 Balanced point-to-point full duplex peer communication |
+| `examples/cs101_bidirectional_reset` | `bidirectional_reset_example.exs` | CS101 Balanced master-first bidirectional link reset (`initiate_link: :after_remote_reset`) |
 | `examples/cs101_slave_files` | `slave_files_example.exs` | CS101 Slave with File Service (disturbance records / files) |
 | `examples/tls_server` | `tls_server_example.exs` | Secure TLS IEC 60870-5-104 Server |
 | `examples/tls_client` | `tls_client_example.exs` | Secure TLS IEC 60870-5-104 Client |
@@ -163,16 +166,25 @@ file = TransparentFile.new(101, "config.xml", "<config/>")
 
 ### 5. Telemetry & Observability
 
-`ex_iec60870` emits structured telemetry events using `:telemetry`:
+`ex_iec60870` emits structured telemetry events using `:telemetry` (see `IEC60870.Telemetry` for the full schema):
 
 ```elixir
 :telemetry.attach_many(
   "iec60870-logger",
   [
-    [:iec60870, :cs104, :raw_message],
     [:iec60870, :cs104, :connection_event],
+    [:iec60870, :cs104, :frame_send],
+    [:iec60870, :cs104, :decode_error],
+    [:iec60870, :cs104, :window],
+    [:iec60870, :cs104, :timer],
+    [:iec60870, :cs104, :queue],
     [:iec60870, :cs104, :asdu],
     [:iec60870, :cs101, :link_state],
+    [:iec60870, :cs101, :transport],
+    [:iec60870, :cs101, :frame_send],
+    [:iec60870, :cs101, :decode_error],
+    [:iec60870, :cs101, :timer],
+    [:iec60870, :cs101, :queue],
     [:iec60870, :file_service, :transfer]
   ],
   fn event, measurements, metadata, _config ->
@@ -182,11 +194,16 @@ file = TransparentFile.new(101, "config.xml", "<config/>")
 )
 ```
 
-## Testing & Documentation
+## Testing, Fuzzing & Documentation
 
 Run the test suite:
 ```bash
 mix test --warnings-as-errors
+```
+
+Run the protocol decoder fuzzer:
+```bash
+mix run fuzz/fuzz_decoders.exs 1000
 ```
 
 Generate HTML and offline markdown documentation:

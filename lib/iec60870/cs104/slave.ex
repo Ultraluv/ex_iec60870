@@ -397,7 +397,16 @@ defmodule IEC60870.CS104.Slave do
           end
 
         state = put_in(state.connections[conn_pid].active, true)
-        notify_conn_event(state, conn_pid, :activated)
+
+        notify_conn_event(state, conn_pid, :activated, %{}, %{
+          stage: :data_transfer,
+          procedure: :startdt,
+          previous_state: :stopped,
+          state: :started,
+          result: :ok,
+          reason: nil
+        })
+
         {:reply, :ok, state}
     end
   end
@@ -410,7 +419,15 @@ defmodule IEC60870.CS104.Slave do
       conn_info ->
         state =
           if conn_info.active do
-            notify_conn_event(state, conn_pid, :deactivated)
+            notify_conn_event(state, conn_pid, :deactivated, %{}, %{
+              stage: :data_transfer,
+              procedure: :stopdt,
+              previous_state: :started,
+              state: :stopped,
+              result: :ok,
+              reason: nil
+            })
+
             put_in(state.connections[conn_pid].active, false)
           else
             state
@@ -462,6 +479,22 @@ defmodule IEC60870.CS104.Slave do
         qpair = Map.fetch!(state.queues, queue_key)
 
         if :queue.len(qpair.high_prio) >= state.max_high_prio_queue_size do
+          IEC60870.Telemetry.execute(
+            [:iec60870, :cs104, :queue],
+            %{queue_size: state.max_high_prio_queue_size},
+            %{
+              protocol: :cs104,
+              role: :server,
+              server_pid: self(),
+              pid: conn_pid,
+              queue: :high_prio,
+              queue_key: queue_key,
+              event: :queue_full,
+              result: :error,
+              reason: :queue_full
+            }
+          )
+
           {:reply, {:error, :queue_full}, state}
         else
           new_qpair = %{qpair | high_prio: :queue.in(asdu, qpair.high_prio)}
@@ -536,13 +569,24 @@ defmodule IEC60870.CS104.Slave do
     end
   end
 
+  def handle_cast({:worker_closing, conn_pid, close_info}, state) do
+    case Map.get(state.connections, conn_pid) do
+      nil ->
+        {:noreply, state}
+
+      conn_info ->
+        updated = Map.put(conn_info, :close_info, close_info)
+        {:noreply, %{state | connections: Map.put(state.connections, conn_pid, updated)}}
+    end
+  end
+
   @impl true
   def handle_info({:accepted, client_socket}, state) do
     state = handle_accepted_socket(client_socket, state)
     {:noreply, state}
   end
 
-  def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
+  def handle_info({:DOWN, _ref, :process, pid, down_reason}, state) do
     case Map.pop(state.connections, pid) do
       {nil, _} ->
         {:noreply, state}
@@ -563,11 +607,38 @@ defmodule IEC60870.CS104.Slave do
               end
           end
 
+        close_info =
+          Map.get(conn_info, :close_info) ||
+            %{
+              stage: :runtime,
+              result: if(down_reason == :normal, do: :ok, else: :error),
+              reason: if(down_reason == :normal, do: :closed, else: {:worker_down, down_reason}),
+              unacked_count: 0,
+              previous_state: if(conn_info.active, do: :started, else: :stopped)
+            }
+
+        {unacked_count, close_meta} = Map.pop(close_info, :unacked_count, 0)
+
         if conn_info.active do
-          notify_conn_event(state, pid, :deactivated)
+          notify_conn_event_with_info(state, pid, conn_info, :deactivated, %{}, %{
+            stage: :data_transfer,
+            procedure: :stopdt,
+            previous_state: :started,
+            state: :stopped,
+            result: :error,
+            reason: Map.get(close_meta, :reason, :closed)
+          })
         end
 
-        notify_conn_event(state, pid, :closed)
+        notify_conn_event_with_info(
+          state,
+          pid,
+          conn_info,
+          :closed,
+          %{unacked_count: unacked_count},
+          Map.merge(%{state: :idle}, close_meta)
+        )
+
         {:noreply, state}
     end
   end
@@ -694,11 +765,23 @@ defmodule IEC60870.CS104.Slave do
 
     cond do
       map_size(state.connections) >= state.max_open_connections ->
+        emit_server_conn_telemetry(nil, peer_info, nil, :rejected, %{}, %{
+          stage: :tcp_accept,
+          result: :error,
+          reason: :max_connections
+        })
+
         close_socket(state.transport, client_socket)
         state
 
       state.connection_request_handler != nil and
           not allow_connection_request?(state.connection_request_handler, peer_info) ->
+        emit_server_conn_telemetry(nil, peer_info, nil, :rejected, %{}, %{
+          stage: :tcp_accept,
+          result: :error,
+          reason: :rejected_by_handler
+        })
+
         close_socket(state.transport, client_socket)
         state
 
@@ -757,10 +840,23 @@ defmodule IEC60870.CS104.Slave do
                 connections: Map.put(state.connections, worker_pid, conn_entry)
             }
 
-            notify_conn_event(new_state, worker_pid, :opened)
+            notify_conn_event(new_state, worker_pid, :opened, %{}, %{
+              stage: :tcp_accept,
+              result: :ok,
+              reason: nil,
+              previous_state: :idle,
+              state: :stopped
+            })
+
             new_state
 
           :reject ->
+            emit_server_conn_telemetry(nil, peer_info, nil, :rejected, %{}, %{
+              stage: :tcp_accept,
+              result: :error,
+              reason: :no_matching_redundancy_group
+            })
+
             close_socket(state.transport, client_socket)
             state
         end
@@ -820,6 +916,18 @@ defmodule IEC60870.CS104.Slave do
 
     low_list =
       if length(qpair.low_prio) >= max_size do
+        IEC60870.Telemetry.execute(
+          [:iec60870, :cs104, :queue],
+          %{queue_size: max_size, dropped_count: 1},
+          %{
+            protocol: :cs104,
+            role: :server,
+            server_pid: self(),
+            queue: :low_prio,
+            event: :overflow_drop
+          }
+        )
+
         tl(qpair.low_prio) ++ [new_entry]
       else
         qpair.low_prio ++ [new_entry]
@@ -879,22 +987,39 @@ defmodule IEC60870.CS104.Slave do
   defp close_socket(:gen_tcp, sock), do: :gen_tcp.close(sock)
   defp close_socket(:ssl, sock), do: :ssl.close(sock)
 
-  defp notify_conn_event(state, conn_pid, event) do
-    peer_info =
-      case Map.get(state.connections, conn_pid) do
-        %{peer: peer} -> peer
-        _ -> nil
-      end
+  defp emit_server_conn_telemetry(conn_pid, peer_info, queue_key, event, extra_meas, extra_meta) do
+    measurements = Map.merge(%{system_time: System.system_time()}, extra_meas)
 
-    IEC60870.Telemetry.execute(
-      [:iec60870, :cs104, :connection_event],
-      %{system_time: System.system_time()},
-      %{
-        pid: conn_pid,
-        server_pid: self(),
-        peer: peer_info,
-        event: event
-      }
+    metadata =
+      Map.merge(
+        %{
+          protocol: :cs104,
+          role: :server,
+          pid: conn_pid,
+          server_pid: self(),
+          peer: peer_info,
+          queue_key: queue_key,
+          event: event
+        },
+        extra_meta
+      )
+
+    IEC60870.Telemetry.execute([:iec60870, :cs104, :connection_event], measurements, metadata)
+  end
+
+  defp notify_conn_event(state, conn_pid, event, extra_meas, extra_meta) do
+    conn_info = Map.get(state.connections, conn_pid) || %{peer: nil, queue_key: nil}
+    notify_conn_event_with_info(state, conn_pid, conn_info, event, extra_meas, extra_meta)
+  end
+
+  defp notify_conn_event_with_info(state, conn_pid, conn_info, event, extra_meas, extra_meta) do
+    emit_server_conn_telemetry(
+      conn_pid,
+      Map.get(conn_info, :peer),
+      Map.get(conn_info, :queue_key),
+      event,
+      extra_meas,
+      extra_meta
     )
 
     if is_function(state.connection_event_handler, 2) do
@@ -1032,7 +1157,7 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
 
   @impl true
   def handle_cast(:close, state) do
-    {:stop, :normal, close_socket(state)}
+    stop_worker(state, %{stage: :close, result: :ok, reason: :local_close})
   end
 
   @impl true
@@ -1056,8 +1181,15 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
 
   def handle_info(:flush_queues, state) do
     case flush_queues(state) do
-      {:ok, new_state} -> {:noreply, new_state}
-      {:error, _reason, new_state} -> {:stop, :normal, close_socket(new_state)}
+      {:ok, new_state} ->
+        {:noreply, new_state}
+
+      {:error, reason, new_state} ->
+        stop_worker(new_state, %{
+          stage: :runtime,
+          result: :error,
+          reason: {:transport_error, reason}
+        })
     end
   end
 
@@ -1080,31 +1212,57 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
         case process_frames(frames, %{state | recv_buffer: rest}) do
           {:ok, state1} ->
             case flush_queues(state1) do
-              {:ok, state2} -> {:noreply, state2}
-              {:error, _reason, state2} -> {:stop, :normal, close_socket(state2)}
+              {:ok, state2} ->
+                {:noreply, state2}
+
+              {:error, reason, state2} ->
+                stop_worker(state2, %{
+                  stage: :runtime,
+                  result: :error,
+                  reason: {:transport_error, reason}
+                })
             end
 
-          {:error, _reason, state1} ->
-            {:stop, :normal, close_socket(state1)}
+          {:error, reason, state1} ->
+            stop_worker(state1, %{stage: :protocol, result: :error, reason: reason})
         end
 
-      {:error, _reason} ->
-        {:stop, :normal, close_socket(state)}
+      {:error, reason} ->
+        Telemetry.execute(
+          [:iec60870, :cs104, :decode_error],
+          %{count: 1, byte_count: byte_size(buffer)},
+          %{
+            protocol: :cs104,
+            role: :server,
+            direction: :received,
+            pid: self(),
+            server_pid: state.slave,
+            peer: state.peer,
+            stage: :frame_decode,
+            reason: reason
+          }
+        )
+
+        stop_worker(state, %{stage: :decode, result: :error, reason: {:protocol_error, reason}})
     end
   end
 
   def handle_info({closed_tag, socket}, %{socket: socket} = state)
       when closed_tag in [:tcp_closed, :ssl_closed] do
-    {:stop, :normal, %{state | socket: nil}}
+    stop_worker(%{state | socket: nil}, %{stage: :runtime, result: :error, reason: :peer_closed})
   end
 
-  def handle_info({error_tag, socket, _reason}, %{socket: socket} = state)
+  def handle_info({error_tag, socket, reason}, %{socket: socket} = state)
       when error_tag in [:tcp_error, :ssl_error] do
-    {:stop, :normal, %{state | socket: nil}}
+    stop_worker(%{state | socket: nil}, %{
+      stage: :runtime,
+      result: :error,
+      reason: {:transport_error, reason}
+    })
   end
 
   def handle_info(:tick, %{socket: nil} = state) do
-    {:stop, :normal, state}
+    stop_worker(state, %{stage: :runtime, result: :error, reason: :peer_closed})
   end
 
   def handle_info(:tick, state) do
@@ -1113,8 +1271,25 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
       tick_ref = Process.send_after(self(), :tick, 50)
       {:noreply, %{state2 | tick_ref: tick_ref}}
     else
-      {:error, _reason, state1} ->
-        {:stop, :normal, close_socket(state1)}
+      {:error, reason, state1} ->
+        close_meta = worker_timeout_close_meta(reason)
+
+        Telemetry.execute(
+          [:iec60870, :cs104, :timer],
+          %{system_time: System.system_time()},
+          %{
+            protocol: :cs104,
+            role: :server,
+            pid: self(),
+            server_pid: state1.slave,
+            peer: state1.peer,
+            timer: Map.get(close_meta, :timer),
+            reason: reason,
+            action: :close
+          }
+        )
+
+        stop_worker(state1, close_meta)
     end
   end
 
@@ -1165,6 +1340,7 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
       case Frame.check_sequence_number(state.sent_asdus, state.send_count, frame_recv_seq) do
         {:ok, remaining_sent, confirmed} ->
           confirm_low_prio(state, confirmed)
+          maybe_emit_window_recovered(state, remaining_sent, length(confirmed))
 
           state = %{
             state
@@ -1191,6 +1367,21 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
               handle_received_asdu(state, asdu)
 
             {:error, reason} ->
+              Telemetry.execute(
+                [:iec60870, :cs104, :decode_error],
+                %{count: 1, byte_count: byte_size(asdu_bin)},
+                %{
+                  protocol: :cs104,
+                  role: :server,
+                  direction: :received,
+                  pid: self(),
+                  server_pid: state.slave,
+                  peer: state.peer,
+                  stage: :asdu_decode,
+                  reason: reason
+                }
+              )
+
               {:error, {:invalid_asdu, reason}, state}
           end
 
@@ -1208,6 +1399,7 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
       case Frame.check_sequence_number(state.sent_asdus, state.send_count, recv_seq) do
         {:ok, remaining_sent, confirmed} ->
           confirm_low_prio(state, confirmed)
+          maybe_emit_window_recovered(state, remaining_sent, length(confirmed))
           state1 = %{state | sent_asdus: remaining_sent}
 
           # Matches cs104_slave.c:3173-3184: if in UNCONFIRMED_STOPPED and all sent I-frames are now confirmed,
@@ -1638,12 +1830,30 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
               entry_id: entry_id
             }
 
+            prev_count = length(state.sent_asdus)
+            new_sent = state.sent_asdus ++ [sent_item]
+
+            if prev_count < state.apci_params.k and length(new_sent) >= state.apci_params.k do
+              Telemetry.execute(
+                [:iec60870, :cs104, :window],
+                %{unacked_count: length(new_sent), window_limit: state.apci_params.k},
+                %{
+                  protocol: :cs104,
+                  role: :server,
+                  pid: self(),
+                  server_pid: state.slave,
+                  peer: state.peer,
+                  event: :window_full
+                }
+              )
+            end
+
             new_state = %{
               state
               | send_count: next_send_count,
                 unconfirmed_received_i_msgs: 0,
                 timeout_t2_triggered: false,
-                sent_asdus: state.sent_asdus ++ [sent_item]
+                sent_asdus: new_sent
             }
 
             {:ok, new_state}
@@ -1730,7 +1940,25 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
     end
   end
 
-  defp write_socket(%{socket: nil}, _bin), do: {:error, :closed}
+  defp write_socket(%{socket: nil} = state, bin) do
+    Telemetry.execute(
+      [:iec60870, :cs104, :frame_send],
+      %{duration: 0, byte_count: byte_size(bin)},
+      %{
+        protocol: :cs104,
+        role: :server,
+        direction: :sent,
+        pid: self(),
+        server_pid: state.slave,
+        peer: state.peer,
+        frame_type: apci_frame_type(bin),
+        result: :error,
+        reason: :closed
+      }
+    )
+
+    {:error, :closed}
+  end
 
   defp write_socket(state, bin) do
     Telemetry.execute([:iec60870, :cs104, :raw_message], %{byte_size: byte_size(bin)}, %{
@@ -1743,10 +1971,97 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
       state.raw_message_handler.(self(), bin, true)
     end
 
-    case state.transport do
-      :ssl -> :ssl.send(state.socket, bin)
-      :gen_tcp -> :gen_tcp.send(state.socket, bin)
+    start_mono = System.monotonic_time()
+
+    res =
+      case state.transport do
+        :ssl -> :ssl.send(state.socket, bin)
+        :gen_tcp -> :gen_tcp.send(state.socket, bin)
+      end
+
+    duration = System.monotonic_time() - start_mono
+
+    {result, reason} =
+      case res do
+        :ok -> {:ok, nil}
+        {:error, r} -> {:error, r}
+      end
+
+    Telemetry.execute(
+      [:iec60870, :cs104, :frame_send],
+      %{duration: duration, byte_count: byte_size(bin)},
+      %{
+        protocol: :cs104,
+        role: :server,
+        direction: :sent,
+        pid: self(),
+        server_pid: state.slave,
+        peer: state.peer,
+        frame_type: apci_frame_type(bin),
+        result: result,
+        reason: reason
+      }
+    )
+
+    res
+  end
+
+  defp maybe_emit_window_recovered(state, remaining_sent, released_count) do
+    k = state.apci_params.k
+
+    if length(state.sent_asdus) >= k and length(remaining_sent) < k do
+      Telemetry.execute(
+        [:iec60870, :cs104, :window],
+        %{
+          unacked_count: length(remaining_sent),
+          window_limit: k,
+          released_count: released_count
+        },
+        %{
+          protocol: :cs104,
+          role: :server,
+          pid: self(),
+          server_pid: state.slave,
+          peer: state.peer,
+          event: :window_recovered
+        }
+      )
     end
+  end
+
+  defp apci_frame_type(<<0x68, _len::8, cf1::8, _::binary>>) do
+    import Bitwise
+
+    cond do
+      (cf1 &&& 0x01) == 0 -> :i_frame
+      (cf1 &&& 0x03) == 1 -> :s_frame
+      (cf1 &&& 0x03) == 3 -> :u_frame
+      true -> :unknown
+    end
+  end
+
+  defp apci_frame_type(_), do: :unknown
+
+  defp stop_worker(state, close_meta) do
+    close_info =
+      close_meta
+      |> Map.put_new(:previous_state, state.con_state)
+      |> Map.put(:unacked_count, length(state.sent_asdus))
+
+    GenServer.cast(state.slave, {:worker_closing, self(), close_info})
+    {:stop, :normal, close_socket(state)}
+  end
+
+  defp worker_timeout_close_meta(:t1_timeout) do
+    %{stage: :timer, result: :error, reason: :t1_timeout, timer: :t1}
+  end
+
+  defp worker_timeout_close_meta(:t3_timeout) do
+    %{stage: :timer, result: :error, reason: :t3_timeout, timer: :t3}
+  end
+
+  defp worker_timeout_close_meta(reason) do
+    %{stage: :timer, result: :error, reason: reason}
   end
 
   defp close_socket(state) do

@@ -35,7 +35,8 @@ defmodule IEC60870.CS101.LinkLayer do
       expected_fcb: true,
       last_sent_asdu_bin: nil,
       last_received_msg: 0,
-      idle_timeout: 500
+      idle_timeout: 500,
+      last_change_reason: nil
     ]
 
     def new(address, %LinkLayerParameters{} = ll_params, idle_timeout \\ 500) do
@@ -73,7 +74,7 @@ defmodule IEC60870.CS101.LinkLayer do
 
     def check_idle_timeout(%__MODULE__{} = ll, now_ms) do
       if now_ms - ll.last_received_msg > ll.idle_timeout do
-        {%{ll | state: :idle}, [{-1, :idle}]}
+        {%{ll | state: :idle, last_change_reason: :idle_timeout}, [{-1, :idle}]}
       else
         {ll, []}
       end
@@ -312,11 +313,20 @@ defmodule IEC60870.CS101.LinkLayer do
        address, user_data}
     end
 
-    defp update_link_state(%__MODULE__{state: old_state} = ll, new_state) do
+    defp update_link_state(%__MODULE__{state: old_state} = ll, new_state, reason \\ nil) do
       if old_state == new_state do
         {ll, []}
       else
-        {%{ll | state: new_state}, [{-1, new_state}]}
+        eff_reason =
+          reason ||
+            case {old_state, new_state} do
+              {:error, :available} -> :recovered
+              {_, :available} -> :frame_received
+              {_, :error} -> :protocol_error
+              _ -> nil
+            end
+
+        {%{ll | state: new_state, last_change_reason: eff_reason}, [{-1, new_state}]}
       end
     end
 
@@ -345,6 +355,8 @@ defmodule IEC60870.CS101.LinkLayer do
         waiting_for_response: false,
         last_send_time: 0,
         original_send_time: 0,
+        retry_count: 0,
+        last_change_reason: nil,
         request_class_1: false,
         request_class_2: false,
         send_link_test: false,
@@ -604,7 +616,8 @@ defmodule IEC60870.CS101.LinkLayer do
                   last_send_time: now_ms,
                   primary_state: :pll_timeout
               },
-              :error
+              :error,
+              :ack_timeout
             )
 
           {sc1, [], changes}
@@ -613,7 +626,11 @@ defmodule IEC60870.CS101.LinkLayer do
         end
       else
         {sc1, changes} =
-          set_sc_state(%{sc | primary_state: :pll_link_layers_available}, :available)
+          set_sc_state(
+            %{sc | retry_count: 0, primary_state: :pll_link_layers_available},
+            :available,
+            :link_reset_confirmed
+          )
 
         {sc1, [], changes}
       end
@@ -725,7 +742,8 @@ defmodule IEC60870.CS101.LinkLayer do
                   send_link_test: false,
                   primary_state: :pll_timeout
               },
-              :error
+              :error,
+              :retry_exhausted
             )
 
           {sc1, [], changes}
@@ -754,7 +772,7 @@ defmodule IEC60870.CS101.LinkLayer do
                }, sc.address, sc.active_message}
             end
 
-          {%{sc | last_send_time: now_ms}, [frame], []}
+          {%{sc | last_send_time: now_ms, retry_count: sc.retry_count + 1}, [frame], []}
         end
       else
         {sc, [], []}
@@ -777,7 +795,8 @@ defmodule IEC60870.CS101.LinkLayer do
                   request_class_2: false,
                   primary_state: :pll_idle
               },
-              :error
+              :error,
+              :retry_exhausted
             )
 
           {sc1, [], changes}
@@ -795,7 +814,7 @@ defmodule IEC60870.CS101.LinkLayer do
                fc: fc
              }, sc.address}
 
-          {%{sc | last_send_time: now_ms}, [frame], []}
+          {%{sc | last_send_time: now_ms, retry_count: sc.retry_count + 1}, [frame], []}
         end
       else
         {sc, [], []}
@@ -1043,11 +1062,24 @@ defmodule IEC60870.CS101.LinkLayer do
 
     defp maybe_dequeue_pending_message(sc), do: sc
 
-    defp set_sc_state(%SlaveConn{state: old_state} = sc, new_state) do
+    defp set_sc_state(%SlaveConn{state: old_state} = sc, new_state, reason \\ nil) do
       if old_state == new_state do
         {sc, []}
       else
-        {%{sc | state: new_state}, [{sc.address, new_state}]}
+        eff_reason =
+          reason ||
+            case {old_state, new_state} do
+              {:error, :available} -> :recovered
+              {_, :available} -> :link_available
+              {_, :busy} -> :link_busy
+              {_, :error} -> :protocol_error
+              _ -> nil
+            end
+
+        retry_count = if new_state == :available, do: 0, else: sc.retry_count
+
+        {%{sc | state: new_state, retry_count: retry_count, last_change_reason: eff_reason},
+         [{sc.address, new_state}]}
       end
     end
 
@@ -1084,6 +1116,8 @@ defmodule IEC60870.CS101.LinkLayer do
       waiting_for_response: false,
       last_send_time: 0,
       original_send_time: 0,
+      retry_count: 0,
+      last_change_reason: nil,
       last_received_msg: nil,
       idle_timeout: 5000,
       send_link_test: false,
@@ -1269,7 +1303,8 @@ defmodule IEC60870.CS101.LinkLayer do
               {bll1, changes} =
                 set_bll_state(
                   %{bll | waiting_for_response: false, primary_state: reset_pstate(bll)},
-                  :error
+                  :error,
+                  :ack_timeout
                 )
 
               {bll1, app_state, [], changes}
@@ -1278,7 +1313,11 @@ defmodule IEC60870.CS101.LinkLayer do
             end
           else
             {bll1, changes} =
-              set_bll_state(%{bll | primary_state: :pll_link_layers_available}, :available)
+              set_bll_state(
+                %{bll | retry_count: 0, primary_state: :pll_link_layers_available},
+                :available,
+                :link_reset_confirmed
+              )
 
             {bll1, app_state, [], changes}
           end
@@ -1357,7 +1396,8 @@ defmodule IEC60870.CS101.LinkLayer do
                       send_link_test: false,
                       primary_state: reset_pstate(bll)
                   },
-                  :error
+                  :error,
+                  :retry_exhausted
                 )
 
               {bll1, app_state, [], changes}
@@ -1385,7 +1425,8 @@ defmodule IEC60870.CS101.LinkLayer do
                    }, bll.other_station_address, bll.last_sent_asdu_bin}
                 end
 
-              {%{bll | last_send_time: now_ms}, app_state, [frame], []}
+              {%{bll | last_send_time: now_ms, retry_count: bll.retry_count + 1}, app_state,
+               [frame], []}
             end
           else
             {bll, app_state, [], []}
@@ -1642,11 +1683,24 @@ defmodule IEC60870.CS101.LinkLayer do
       end
     end
 
-    defp set_bll_state(%__MODULE__{state: old_state} = bll, new_state) do
+    defp set_bll_state(%__MODULE__{state: old_state} = bll, new_state, reason \\ nil) do
       if old_state == new_state do
         {bll, []}
       else
-        {%{bll | state: new_state}, [{-1, new_state}]}
+        eff_reason =
+          reason ||
+            case {old_state, new_state} do
+              {:error, :available} -> :recovered
+              {_, :available} -> :link_available
+              {_, :busy} -> :link_busy
+              {_, :error} -> :protocol_error
+              _ -> nil
+            end
+
+        retry_count = if new_state == :available, do: 0, else: bll.retry_count
+
+        {%{bll | state: new_state, retry_count: retry_count, last_change_reason: eff_reason},
+         [{-1, new_state}]}
       end
     end
 

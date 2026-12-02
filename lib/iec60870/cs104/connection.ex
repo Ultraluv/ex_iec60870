@@ -257,7 +257,7 @@ defmodule IEC60870.CS104.Connection do
   end
 
   def handle_call(:close, _from, state) do
-    new_state = do_close(state, :closed)
+    new_state = do_close(state, :closed, %{stage: :close, result: :ok, reason: :local_close})
     {:reply, :ok, new_state}
   end
 
@@ -271,6 +271,7 @@ defmodule IEC60870.CS104.Connection do
     case write_socket(state, bin) do
       :ok ->
         now = now_ms()
+        prev_state = state.con_state
 
         new_state = %{
           state
@@ -278,10 +279,25 @@ defmodule IEC60870.CS104.Connection do
             u_message_timeout: now + state.apci_params.t1 * 1000
         }
 
+        emit_connection_telemetry(new_state, :startdt_pending, %{}, %{
+          stage: :data_transfer,
+          procedure: :startdt,
+          previous_state: prev_state,
+          state: :waiting_for_startdt_con,
+          result: :pending,
+          reason: nil
+        })
+
         {:reply, :ok, new_state}
 
-      {:error, _} = err ->
-        {:reply, err, do_close(state, :closed)}
+      {:error, reason} = err ->
+        {:reply, err,
+         do_close(state, :closed, %{
+           stage: :data_transfer,
+           procedure: :startdt,
+           result: :error,
+           reason: {:transport_error, reason}
+         })}
     end
   end
 
@@ -302,6 +318,7 @@ defmodule IEC60870.CS104.Connection do
     case write_socket(state, bin) do
       :ok ->
         now = now_ms()
+        prev_state = state.con_state
 
         new_state = %{
           state
@@ -309,10 +326,25 @@ defmodule IEC60870.CS104.Connection do
             u_message_timeout: now + state.apci_params.t1 * 1000
         }
 
+        emit_connection_telemetry(new_state, :stopdt_pending, %{}, %{
+          stage: :data_transfer,
+          procedure: :stopdt,
+          previous_state: prev_state,
+          state: :waiting_for_stopdt_con,
+          result: :pending,
+          reason: nil
+        })
+
         {:reply, :ok, new_state}
 
-      {:error, _} = err ->
-        {:reply, err, do_close(state, :closed)}
+      {:error, reason} = err ->
+        {:reply, err,
+         do_close(state, :closed, %{
+           stage: :data_transfer,
+           procedure: :stopdt,
+           result: :error,
+           reason: {:transport_error, reason}
+         })}
     end
   end
 
@@ -336,8 +368,13 @@ defmodule IEC60870.CS104.Connection do
 
         {:reply, :ok, new_state}
 
-      {:error, _} = err ->
-        {:reply, err, do_close(state, :closed)}
+      {:error, reason} = err ->
+        {:reply, err,
+         do_close(state, :closed, %{
+           stage: :runtime,
+           result: :error,
+           reason: {:transport_error, reason}
+         })}
     end
   end
 
@@ -446,23 +483,57 @@ defmodule IEC60870.CS104.Connection do
           {:ok, new_state} ->
             {:noreply, new_state}
 
-          {:error, _reason, new_state} ->
-            {:noreply, do_close(new_state, :closed)}
+          {:error, reason, new_state} ->
+            {:noreply,
+             do_close(new_state, :closed, %{
+               stage: :protocol,
+               result: :error,
+               reason: reason
+             })}
         end
 
-      {:error, _reason} ->
-        {:noreply, do_close(state, :closed)}
+      {:error, reason} ->
+        Telemetry.execute(
+          [:iec60870, :cs104, :decode_error],
+          %{count: 1, byte_count: byte_size(buffer)},
+          %{
+            protocol: :cs104,
+            role: :client,
+            direction: :received,
+            pid: self(),
+            peer: {state.host, state.port},
+            stage: :frame_decode,
+            reason: reason
+          }
+        )
+
+        {:noreply,
+         do_close(state, :closed, %{
+           stage: :decode,
+           result: :error,
+           reason: {:protocol_error, reason}
+         })}
     end
   end
 
   def handle_info({closed_tag, socket}, %{socket: socket} = state)
       when closed_tag in [:tcp_closed, :ssl_closed] do
-    {:noreply, do_close(%{state | socket: nil}, :closed)}
+    {:noreply,
+     do_close(%{state | socket: nil}, :closed, %{
+       stage: :runtime,
+       result: :error,
+       reason: :peer_closed
+     })}
   end
 
-  def handle_info({error_tag, socket, _reason}, %{socket: socket} = state)
+  def handle_info({error_tag, socket, reason}, %{socket: socket} = state)
       when error_tag in [:tcp_error, :ssl_error] do
-    {:noreply, do_close(%{state | socket: nil}, :closed)}
+    {:noreply,
+     do_close(%{state | socket: nil}, :closed, %{
+       stage: :runtime,
+       result: :error,
+       reason: {:transport_error, reason}
+     })}
   end
 
   def handle_info(:tick, %{socket: nil} = state) do
@@ -475,8 +546,51 @@ defmodule IEC60870.CS104.Connection do
         tick_ref = Process.send_after(self(), :tick, 100)
         {:noreply, %{new_state | tick_ref: tick_ref}}
 
-      {:error, _reason, new_state} ->
-        {:noreply, do_close(new_state, :closed)}
+      {:error, reason, new_state} ->
+        close_meta = timeout_close_meta(new_state, reason)
+
+        Telemetry.execute(
+          [:iec60870, :cs104, :timer],
+          %{system_time: System.system_time()},
+          %{
+            protocol: :cs104,
+            role: :client,
+            pid: self(),
+            peer: {new_state.host, new_state.port},
+            timer: Map.get(close_meta, :timer),
+            reason: reason,
+            action: :close
+          }
+        )
+
+        case {new_state.con_state, reason} do
+          {:waiting_for_startdt_con, :u_message_t1_timeout} ->
+            emit_connection_telemetry(new_state, :startdt_timeout, %{}, %{
+              stage: :data_transfer,
+              procedure: :startdt,
+              previous_state: :waiting_for_startdt_con,
+              state: :idle,
+              result: :error,
+              reason: :t1_timeout,
+              timer: :t1
+            })
+
+          {:waiting_for_stopdt_con, :u_message_t1_timeout} ->
+            emit_connection_telemetry(new_state, :stopdt_timeout, %{}, %{
+              stage: :data_transfer,
+              procedure: :stopdt,
+              previous_state: :waiting_for_stopdt_con,
+              state: :idle,
+              result: :error,
+              reason: :t1_timeout,
+              timer: :t1
+            })
+
+          _ ->
+            :ok
+        end
+
+        {:noreply, do_close(new_state, :closed, close_meta)}
     end
   end
 
@@ -485,7 +599,7 @@ defmodule IEC60870.CS104.Connection do
   @impl true
   def terminate(_reason, state) do
     if state.socket do
-      do_close(state, :closed)
+      do_close(state, :closed, %{stage: :terminate, result: :ok, reason: :process_terminate})
     end
 
     :ok
@@ -498,12 +612,13 @@ defmodule IEC60870.CS104.Connection do
   defp do_connect(state) do
     state =
       if state.socket do
-        do_close(state, :closed)
+        do_close(state, :closed, %{stage: :reconnect, result: :ok, reason: :local_reconnect})
       else
         state
       end
 
     now = now_ms()
+    start_mono = System.monotonic_time()
 
     state = %{
       state
@@ -542,21 +657,51 @@ defmodule IEC60870.CS104.Connection do
         :gen_tcp.connect(char_host, state.port, tcp_opts, timeout_ms)
       end
 
+    duration = System.monotonic_time() - start_mono
+
     case connect_res do
       {:ok, socket} ->
         tick_ref = Process.send_after(self(), :tick, 100)
         new_state = %{state | socket: socket, con_state: :inactive, tick_ref: tick_ref}
-        notify_connection_event(new_state, :opened)
+
+        notify_connection_event(
+          new_state,
+          :opened,
+          %{duration: duration},
+          %{
+            stage: :tcp_connect,
+            result: :ok,
+            reason: nil,
+            previous_state: :idle,
+            state: :inactive
+          }
+        )
+
         {:ok, new_state}
 
       {:error, reason} ->
-        notify_connection_event(state, :failed)
+        notify_connection_event(
+          state,
+          :failed,
+          %{duration: duration},
+          %{
+            stage: :tcp_connect,
+            result: :error,
+            reason: reason,
+            previous_state: :idle,
+            state: :idle
+          }
+        )
+
         {:error, reason, state}
     end
   end
 
-  defp do_close(state, event) do
+  defp do_close(state, event, close_meta) do
     if state.tick_ref, do: Process.cancel_timer(state.tick_ref)
+
+    unacked_count = length(state.sent_asdus)
+    previous_state = state.con_state
 
     state =
       if state.socket != nil and state.unconfirmed_received_i_msgs > 0 do
@@ -579,11 +724,24 @@ defmodule IEC60870.CS104.Connection do
       | socket: nil,
         con_state: :idle,
         tick_ref: nil,
-        recv_buffer: <<>>
+        recv_buffer: <<>>,
+        sent_asdus: []
     }
 
     if was_active do
-      notify_connection_event(new_state, event)
+      meta =
+        Map.merge(
+          %{
+            stage: :close,
+            result: :ok,
+            reason: :local_close,
+            previous_state: previous_state,
+            state: :idle
+          },
+          close_meta
+        )
+
+      notify_connection_event(new_state, event, %{unacked_count: unacked_count}, meta)
     end
 
     new_state
@@ -600,9 +758,28 @@ defmodule IEC60870.CS104.Connection do
 
         if state2.con_state != old_con_state do
           case state2.con_state do
-            :active -> notify_connection_event(state2, :startdt_con_received)
-            :inactive -> notify_connection_event(state2, :stopdt_con_received)
-            _ -> :ok
+            :active ->
+              notify_connection_event(state2, :startdt_con_received, %{}, %{
+                stage: :data_transfer,
+                procedure: :startdt,
+                previous_state: old_con_state,
+                state: :active,
+                result: :ok,
+                reason: nil
+              })
+
+            :inactive ->
+              notify_connection_event(state2, :stopdt_con_received, %{}, %{
+                stage: :data_transfer,
+                procedure: :stopdt,
+                previous_state: old_con_state,
+                state: :inactive,
+                result: :ok,
+                reason: nil
+              })
+
+            _ ->
+              :ok
           end
         end
 
@@ -638,7 +815,9 @@ defmodule IEC60870.CS104.Connection do
 
       true ->
         case Frame.check_sequence_number(state.sent_asdus, state.send_count, frame_recv_seq) do
-          {:ok, remaining_sent, _confirmed} ->
+          {:ok, remaining_sent, confirmed} ->
+            maybe_emit_window_recovered(state, remaining_sent, length(confirmed))
+
             case ASDU.decode(asdu_bin, state.al_params) do
               {:ok, asdu} ->
                 new_state = %{
@@ -652,6 +831,20 @@ defmodule IEC60870.CS104.Connection do
                 {:ok, new_state}
 
               {:error, reason} ->
+                Telemetry.execute(
+                  [:iec60870, :cs104, :decode_error],
+                  %{count: 1, byte_count: byte_size(asdu_bin)},
+                  %{
+                    protocol: :cs104,
+                    role: :client,
+                    direction: :received,
+                    pid: self(),
+                    peer: {state.host, state.port},
+                    stage: :asdu_decode,
+                    reason: reason
+                  }
+                )
+
                 {:error, {:invalid_asdu, reason}, state}
             end
 
@@ -663,7 +856,8 @@ defmodule IEC60870.CS104.Connection do
 
   defp handle_frame({:s_frame, recv_seq}, state) do
     case Frame.check_sequence_number(state.sent_asdus, state.send_count, recv_seq) do
-      {:ok, remaining_sent, _confirmed} ->
+      {:ok, remaining_sent, confirmed} ->
+        maybe_emit_window_recovered(state, remaining_sent, length(confirmed))
         {:ok, %{state | sent_asdus: remaining_sent}}
 
       {:error, reason} ->
@@ -718,6 +912,20 @@ defmodule IEC60870.CS104.Connection do
 
   defp send_asdu_internal(state, asdu) do
     if sent_buffer_full?(state) do
+      Telemetry.execute(
+        [:iec60870, :cs104, :window],
+        %{unacked_count: length(state.sent_asdus), window_limit: state.apci_params.k},
+        %{
+          protocol: :cs104,
+          role: :client,
+          pid: self(),
+          peer: {state.host, state.port},
+          event: :window_rejected,
+          result: :error,
+          reason: :transmit_buffer_full
+        }
+      )
+
       {:error, :transmit_buffer_full, state}
     else
       case ASDU.encode(asdu, state.al_params) do
@@ -748,18 +956,40 @@ defmodule IEC60870.CS104.Connection do
                 sent_time: now
               }
 
+              prev_count = length(state.sent_asdus)
+              new_sent = state.sent_asdus ++ [entry]
+
+              if prev_count < state.apci_params.k and length(new_sent) >= state.apci_params.k do
+                Telemetry.execute(
+                  [:iec60870, :cs104, :window],
+                  %{unacked_count: length(new_sent), window_limit: state.apci_params.k},
+                  %{
+                    protocol: :cs104,
+                    role: :client,
+                    pid: self(),
+                    peer: {state.host, state.port},
+                    event: :window_full
+                  }
+                )
+              end
+
               new_state = %{
                 state
                 | send_count: next_send_count,
                   unconfirmed_received_i_msgs: 0,
                   timeout_t2_triggered: false,
-                  sent_asdus: state.sent_asdus ++ [entry]
+                  sent_asdus: new_sent
               }
 
               {:ok, new_state}
 
             {:error, reason} ->
-              {:error, reason, do_close(state, :closed)}
+              {:error, reason,
+               do_close(state, :closed, %{
+                 stage: :runtime,
+                 result: :error,
+                 reason: {:transport_error, reason}
+               })}
           end
 
         {:error, reason} ->
@@ -797,6 +1027,21 @@ defmodule IEC60870.CS104.Connection do
 
           case write_socket(state, bin) do
             :ok ->
+              Telemetry.execute(
+                [:iec60870, :cs104, :timer],
+                %{system_time: System.system_time()},
+                %{
+                  protocol: :cs104,
+                  role: :client,
+                  pid: self(),
+                  peer: {state.host, state.port},
+                  timer: :t3,
+                  procedure: :testfr,
+                  reason: :idle_timeout,
+                  action: :send_testfr
+                }
+              )
+
               {:ok,
                %{
                  state
@@ -839,7 +1084,24 @@ defmodule IEC60870.CS104.Connection do
     end
   end
 
-  defp write_socket(%{socket: nil}, _bin), do: {:error, :closed}
+  defp write_socket(%{socket: nil} = state, bin) do
+    Telemetry.execute(
+      [:iec60870, :cs104, :frame_send],
+      %{duration: 0, byte_count: byte_size(bin)},
+      %{
+        protocol: :cs104,
+        role: :client,
+        direction: :sent,
+        pid: self(),
+        peer: {state.host, state.port},
+        frame_type: apci_frame_type(bin),
+        result: :error,
+        reason: :closed
+      }
+    )
+
+    {:error, :closed}
+  end
 
   defp write_socket(state, bin) do
     Telemetry.execute([:iec60870, :cs104, :raw_message], %{byte_size: byte_size(bin)}, %{
@@ -852,23 +1114,113 @@ defmodule IEC60870.CS104.Connection do
       state.raw_message_handler.(self(), bin, true)
     end
 
-    case state.transport do
-      :ssl -> :ssl.send(state.socket, bin)
-      :gen_tcp -> :gen_tcp.send(state.socket, bin)
+    start_mono = System.monotonic_time()
+
+    res =
+      case state.transport do
+        :ssl -> :ssl.send(state.socket, bin)
+        :gen_tcp -> :gen_tcp.send(state.socket, bin)
+      end
+
+    duration = System.monotonic_time() - start_mono
+
+    {result, reason} =
+      case res do
+        :ok -> {:ok, nil}
+        {:error, r} -> {:error, r}
+      end
+
+    Telemetry.execute(
+      [:iec60870, :cs104, :frame_send],
+      %{duration: duration, byte_count: byte_size(bin)},
+      %{
+        protocol: :cs104,
+        role: :client,
+        direction: :sent,
+        pid: self(),
+        peer: {state.host, state.port},
+        frame_type: apci_frame_type(bin),
+        result: result,
+        reason: reason
+      }
+    )
+
+    res
+  end
+
+  defp maybe_emit_window_recovered(state, remaining_sent, released_count) do
+    k = state.apci_params.k
+
+    if length(state.sent_asdus) >= k and length(remaining_sent) < k do
+      Telemetry.execute(
+        [:iec60870, :cs104, :window],
+        %{
+          unacked_count: length(remaining_sent),
+          window_limit: k,
+          released_count: released_count
+        },
+        %{
+          protocol: :cs104,
+          role: :client,
+          pid: self(),
+          peer: {state.host, state.port},
+          event: :window_recovered
+        }
+      )
     end
   end
 
-  defp notify_connection_event(state, event) do
-    Telemetry.execute(
-      [:iec60870, :cs104, :connection_event],
-      %{system_time: System.system_time()},
-      %{
-        pid: self(),
-        event: event,
-        host: state.host,
-        port: state.port
-      }
-    )
+  defp apci_frame_type(<<0x68, _len::8, cf1::8, _::binary>>) do
+    import Bitwise
+
+    cond do
+      (cf1 &&& 0x01) == 0 -> :i_frame
+      (cf1 &&& 0x03) == 1 -> :s_frame
+      (cf1 &&& 0x03) == 3 -> :u_frame
+      true -> :unknown
+    end
+  end
+
+  defp apci_frame_type(_), do: :unknown
+
+  defp timeout_close_meta(_state, :testfr_con_timeout) do
+    %{stage: :timer, result: :error, reason: :testfr_con_timeout, timer: :t3}
+  end
+
+  defp timeout_close_meta(_state, :u_message_t1_timeout) do
+    %{stage: :timer, result: :error, reason: :u_message_t1_timeout, timer: :t1}
+  end
+
+  defp timeout_close_meta(_state, :i_message_t1_timeout) do
+    %{stage: :timer, result: :error, reason: :i_message_t1_timeout, timer: :t1}
+  end
+
+  defp timeout_close_meta(_state, reason) do
+    %{stage: :timer, result: :error, reason: {:transport_error, reason}, timer: :t3}
+  end
+
+  defp emit_connection_telemetry(state, event, extra_meas, extra_meta) do
+    measurements = Map.merge(%{system_time: System.system_time()}, extra_meas)
+
+    metadata =
+      Map.merge(
+        %{
+          protocol: :cs104,
+          role: :client,
+          pid: self(),
+          event: event,
+          host: state.host,
+          port: state.port,
+          peer: {state.host, state.port}
+        },
+        extra_meta
+      )
+
+    Telemetry.execute([:iec60870, :cs104, :connection_event], measurements, metadata)
+  end
+
+  defp notify_connection_event(state, event, extra_meas, extra_meta) do
+    emit_connection_telemetry(state, event, extra_meas, extra_meta)
 
     cond do
       is_function(state.connection_handler, 2) ->

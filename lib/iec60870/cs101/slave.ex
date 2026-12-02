@@ -42,6 +42,7 @@ defmodule IEC60870.CS101.Slave do
     other_station_address: 0,
     dir: false,
     recv_buffer: <<>>,
+    link_states: %{},
     tick_interval_ms: 20
   ]
 
@@ -182,6 +183,22 @@ defmodule IEC60870.CS101.Slave do
         other ->
           other
       end
+
+    transport_mod = elem(transport, 0)
+
+    Telemetry.execute(
+      [:iec60870, :cs101, :transport],
+      %{system_time: System.system_time()},
+      %{
+        protocol: :cs101,
+        role: :slave,
+        pid: self(),
+        transport: transport_mod,
+        stage: :attach,
+        result: :ok,
+        reason: nil
+      }
+    )
 
     link_layer =
       case mode do
@@ -349,11 +366,41 @@ defmodule IEC60870.CS101.Slave do
   # ===========================================================================
 
   defp do_enqueue_class_1(state, asdu) do
+    if Queue.full?(state.class_1_queue) do
+      Telemetry.execute(
+        [:iec60870, :cs101, :queue],
+        %{queue_size: state.class_1_queue.max_size, dropped_count: 1},
+        %{
+          protocol: :cs101,
+          role: :slave,
+          pid: self(),
+          address: state.link_address,
+          queue: :class_1,
+          event: :overflow_drop
+        }
+      )
+    end
+
     {:ok, q} = Queue.enqueue(state.class_1_queue, asdu)
     %{state | class_1_queue: q}
   end
 
   defp do_enqueue_class_2(state, asdu) do
+    if Queue.full?(state.class_2_queue) do
+      Telemetry.execute(
+        [:iec60870, :cs101, :queue],
+        %{queue_size: state.class_2_queue.max_size, dropped_count: 1},
+        %{
+          protocol: :cs101,
+          role: :slave,
+          pid: self(),
+          address: state.link_address,
+          queue: :class_2,
+          event: :overflow_drop
+        }
+      )
+    end
+
     {:ok, q} = Queue.enqueue(state.class_2_queue, asdu)
     %{state | class_2_queue: q}
   end
@@ -391,7 +438,22 @@ defmodule IEC60870.CS101.Slave do
         state1 = Enum.reduce(frames, %{state | recv_buffer: rest}, &process_frame(&2, &1))
         step_link_layer(state1)
 
-      {:error, _reason, rest} ->
+      {:error, reason, rest} ->
+        Telemetry.execute(
+          [:iec60870, :cs101, :decode_error],
+          %{count: 1, byte_count: byte_size(buf)},
+          %{
+            protocol: :cs101,
+            role: :slave,
+            direction: :received,
+            pid: self(),
+            address: state.link_address,
+            transport: elem(state.transport, 0),
+            stage: :frame_decode,
+            reason: reason
+          }
+        )
+
         %{state | recv_buffer: rest}
     end
   end
@@ -417,7 +479,21 @@ defmodule IEC60870.CS101.Slave do
           {:ok, asdu} ->
             st |> handle_received_asdu(asdu) |> flush_internal_mailbox()
 
-          {:error, _} ->
+          {:error, reason} ->
+            Telemetry.execute(
+              [:iec60870, :cs101, :decode_error],
+              %{count: 1, byte_count: byte_size(asdu_bin)},
+              %{
+                protocol: :cs101,
+                role: :slave,
+                direction: :received,
+                pid: self(),
+                address: st.link_address,
+                stage: :asdu_decode,
+                reason: reason
+              }
+            )
+
             st
         end
       end,
@@ -435,12 +511,7 @@ defmodule IEC60870.CS101.Slave do
 
     state2 = %{state1 | link_layer: sll}
     send_frames(state2, frames_to_send)
-
-    Enum.each(state_changes, fn {addr, new_ls} ->
-      notify_link_state(state2, addr, new_ls)
-    end)
-
-    state2
+    notify_link_states(state2, state_changes)
   end
 
   defp process_frame(%{mode: :balanced} = state, frame) do
@@ -452,7 +523,21 @@ defmodule IEC60870.CS101.Slave do
           {:ok, asdu} ->
             st |> handle_received_asdu(asdu) |> flush_internal_mailbox()
 
-          {:error, _} ->
+          {:error, reason} ->
+            Telemetry.execute(
+              [:iec60870, :cs101, :decode_error],
+              %{count: 1, byte_count: byte_size(asdu_bin)},
+              %{
+                protocol: :cs101,
+                role: :slave,
+                direction: :received,
+                pid: self(),
+                address: st.link_address,
+                stage: :asdu_decode,
+                reason: reason
+              }
+            )
+
             st
         end
       end
@@ -463,24 +548,14 @@ defmodule IEC60870.CS101.Slave do
 
     state2 = %{state1 | link_layer: bll}
     send_frames(state2, frames_to_send)
-
-    Enum.each(state_changes, fn {addr, new_ls} ->
-      notify_link_state(state2, addr, new_ls)
-    end)
-
-    state2
+    notify_link_states(state2, state_changes)
   end
 
   defp step_link_layer(%{mode: :unbalanced} = state) do
     now = now_ms()
     {sll, state_changes} = SecondaryUnbalanced.check_idle_timeout(state.link_layer, now)
     state = %{state | link_layer: sll}
-
-    Enum.each(state_changes, fn {addr, new_ls} ->
-      notify_link_state(state, addr, new_ls)
-    end)
-
-    state
+    notify_link_states(state, state_changes)
   end
 
   defp step_link_layer(%{mode: :balanced} = state) do
@@ -498,12 +573,7 @@ defmodule IEC60870.CS101.Slave do
 
     state2 = %{state1 | link_layer: bll}
     send_frames(state2, frames_to_send)
-
-    Enum.each(state_changes, fn {addr, new_ls} ->
-      notify_link_state(state2, addr, new_ls)
-    end)
-
-    state2
+    notify_link_states(state2, state_changes)
   end
 
   defp pop_encoded_from_queue(state, field) do
@@ -787,7 +857,47 @@ defmodule IEC60870.CS101.Slave do
             state.raw_message_handler.(self(), bin, true)
           end
 
-          Transport.send_data(state.transport, bin)
+          start_mono = System.monotonic_time()
+          res = Transport.send_data(state.transport, bin)
+          duration = System.monotonic_time() - start_mono
+
+          {result, reason} =
+            case res do
+              :ok -> {:ok, nil}
+              {:error, r} -> {:error, r}
+            end
+
+          Telemetry.execute(
+            [:iec60870, :cs101, :frame_send],
+            %{duration: duration, byte_count: byte_size(bin)},
+            %{
+              protocol: :cs101,
+              role: :slave,
+              direction: :sent,
+              pid: self(),
+              transport: elem(state.transport, 0),
+              address: frame_address(frame, state),
+              frame_type: frame_type(frame),
+              result: result,
+              reason: reason
+            }
+          )
+
+          if result == :error do
+            Telemetry.execute(
+              [:iec60870, :cs101, :transport],
+              %{system_time: System.system_time(), byte_size: byte_size(bin)},
+              %{
+                protocol: :cs101,
+                role: :slave,
+                pid: self(),
+                transport: elem(state.transport, 0),
+                stage: :io_error,
+                result: :error,
+                reason: reason
+              }
+            )
+          end
 
         {:error, _} ->
           :ok
@@ -795,12 +905,47 @@ defmodule IEC60870.CS101.Slave do
     end)
   end
 
+  defp notify_link_states(state, []), do: state
+
+  defp notify_link_states(state, state_changes) do
+    Enum.reduce(state_changes, state, fn {addr, new_ls}, acc ->
+      notify_link_state(acc, addr, new_ls)
+    end)
+  end
+
   defp notify_link_state(state, addr, new_state) do
-    Telemetry.execute([:iec60870, :cs101, :link_state], %{system_time: System.system_time()}, %{
-      pid: self(),
-      address: addr,
-      link_state: new_state
-    })
+    prev_state = Map.get(state.link_states, addr, :idle)
+    {reason, retry_count} = link_state_diagnostics(state)
+
+    Telemetry.execute(
+      [:iec60870, :cs101, :link_state],
+      %{system_time: System.system_time(), retry_count: retry_count},
+      %{
+        protocol: :cs101,
+        role: :slave,
+        pid: self(),
+        address: addr,
+        previous_state: prev_state,
+        link_state: new_state,
+        reason: reason
+      }
+    )
+
+    if reason in [:ack_timeout, :retry_exhausted, :idle_timeout] do
+      Telemetry.execute(
+        [:iec60870, :cs101, :timer],
+        %{system_time: System.system_time(), retry_count: retry_count},
+        %{
+          protocol: :cs101,
+          role: :slave,
+          pid: self(),
+          address: addr,
+          timer: reason,
+          reason: reason,
+          action: if(reason == :idle_timeout, do: :idle, else: :reset_link)
+        }
+      )
+    end
 
     if is_function(state.link_state_handler, 3) do
       state.link_state_handler.(self(), addr, new_state)
@@ -809,6 +954,24 @@ defmodule IEC60870.CS101.Slave do
     if is_pid(state.owner) do
       send(state.owner, {:iec60870_cs101_slave, self(), {:link_state, addr, new_state}})
     end
+
+    %{state | link_states: Map.put(state.link_states, addr, new_state)}
+  end
+
+  defp frame_type(:single_char_ack), do: :single_char_ack
+  defp frame_type({:fixed_frame, _, _}), do: :fixed_frame
+  defp frame_type({:variable_frame, _, _, _}), do: :variable_frame
+
+  defp frame_address({:fixed_frame, _, addr}, _state), do: addr
+  defp frame_address({:variable_frame, _, addr, _}, _state), do: addr
+  defp frame_address(_, state), do: state.link_address
+
+  defp link_state_diagnostics(%{mode: :balanced, link_layer: bll}) do
+    {bll.last_change_reason, bll.retry_count}
+  end
+
+  defp link_state_diagnostics(%{mode: :unbalanced, link_layer: sll}) do
+    {sll.last_change_reason, 0}
   end
 
   defp now_ms, do: System.monotonic_time(:millisecond)

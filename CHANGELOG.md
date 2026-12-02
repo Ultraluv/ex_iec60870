@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.7
+
+### Added
+- **P1 Telemetry diagnostics**:
+  - Enriched `[:iec60870, :cs104, :connection_event]` with `protocol`, `role`, `stage`, `result`, `reason`, `previous_state`, `state`, `procedure` (`:startdt` / `:stopdt`), `timer`, monotonic `duration` on TCP connect, and `unacked_count` on close; preserved server `peer` and `queue_key` on close and rejection reasons on accept.
+  - Enriched `[:iec60870, :cs101, :link_state]` with `protocol`, `role`, `previous_state`, `reason`, and `retry_count` across Master and Slave (balanced and unbalanced).
+  - Added `[:iec60870, :cs101, :transport]` for UART open/close (`duration`, underlying error reason), transport attach, and send I/O errors.
+- **P2 Telemetry diagnostics**:
+  - Added `[:iec60870, :cs104, :frame_send]` and `[:iec60870, :cs101, :frame_send]` recording transport send results (`result`, `reason`, `frame_type`, `byte_count`, `duration`).
+  - Added `[:iec60870, :cs104, :decode_error]` and `[:iec60870, :cs101, :decode_error]` separating `:frame_decode` and `:asdu_decode` failures without raw payload leakage.
+  - Added `[:iec60870, :cs104, :window]` (`:window_full`, `:window_recovered`, `:window_rejected`), `[:iec60870, :cs104 | :cs101, :timer]`, and `[:iec60870, :cs104 | :cs101, :queue]` (`:overflow_drop`, `:queue_full`).
+
 ## 0.1.6
 
 ### Added
