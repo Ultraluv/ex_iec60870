@@ -17,8 +17,8 @@ A pure Elixir implementation of IEC 60870-5-101 and IEC 60870-5-104 (Master & Sl
 - **IEC 60870-5-101 (FT 1.2 Serial / Virtual Bus)**:
   - FT 1.2 framing (variable, fixed, and single-byte ACK `0xE5`).
   - Balanced and Unbalanced Primary/Secondary link-layer state machines (`FCB/FCV`, `ACD/DFC`).
-  - Master (`IEC60870.CS101.Master`) & Slave (`IEC60870.CS101.Slave`) GenServers.
-  - Modular transport: in-memory `VirtualBus` and optional hardware serial port `Circuits.UART`.
+  - Master (`IEC60870.CS101.Master`) & Slave (`IEC60870.CS101.Slave`) GenServers with explicit per-command `slave_address` targeting and optional built-in unbalanced polling (`auto_poll_ms`).
+  - Modular transport: in-memory `VirtualBus` and built-in managed `Circuits.UART` serial lifecycle (`tty:` + `uart_opts:` with automatic close/stop on terminate and I/O error handling).
 - **Bidirectional File Transfer**:
   - `IEC60870.FileService.Server` & `IEC60870.FileService.Client` supporting directory query, file upload, download, and log query (`F_SC_NB_1`).
 - **Telemetry & Observability**:
@@ -31,7 +31,7 @@ Add `ex_iec60870` to your `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ex_iec60870, "~> 0.1.7"}
+    {:ex_iec60870, "~> 0.1.8"}
   ]
 end
 ```
@@ -145,8 +145,19 @@ alias IEC60870.CS101.Transport.VirtualBus
   owner: self()
 )
 
-# Send interrogation
+# Send interrogation (optionally targeting a specific unbalanced slave_address without mutable switching)
 Master.send_interrogation_command(master, :activation, 1, 20)
+Master.send_interrogation_command(master, :activation, 1, 20, 2)
+
+# Managed hardware UART lifecycle (automatically opens, receives, reports I/O errors, and closes on stop)
+{:ok, _uart_master} = Master.start_link(
+  tty: "/dev/ttyUSB0",
+  uart_opts: [speed: 9600, parity: :even, data_bits: 8, stop_bits: 1],
+  mode: :unbalanced,
+  slaves: [1, 2],
+  auto_poll_ms: 200,
+  telemetry_context: %{channel_id: "ch1"}
+)
 ```
 
 ### 4. File Transfer Service
@@ -166,7 +177,7 @@ file = TransparentFile.new(101, "config.xml", "<config/>")
 
 ### 5. Telemetry & Observability
 
-`ex_iec60870` emits structured telemetry events using `:telemetry` (see `IEC60870.Telemetry` for the full schema):
+`ex_iec60870` emits structured telemetry events using `:telemetry` (see `IEC60870.Telemetry` for the full schema). All CS101/CS104 client and server `start_link/1` entrypoints also accept an optional flat `telemetry_context: %{...}` map merged underneath native library metadata (preserving native fields such as `:result`, `:stage`, and `:reason`):
 
 ```elixir
 :telemetry.attach_many(

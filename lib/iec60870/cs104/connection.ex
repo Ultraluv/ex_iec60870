@@ -223,6 +223,7 @@ defmodule IEC60870.CS104.Connection do
 
   @impl true
   def init(opts) do
+    Telemetry.put_context(Keyword.get(opts, :telemetry_context))
     tls_opts = Keyword.get(opts, :tls_opts)
     default_port = if tls_opts, do: 19998, else: 2404
 

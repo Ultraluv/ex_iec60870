@@ -19,6 +19,7 @@ defmodule IEC60870.CS101.Slave do
 
   defstruct [
     :transport,
+    :tty,
     :mode,
     :ll_params,
     :al_params,
@@ -38,6 +39,11 @@ defmodule IEC60870.CS101.Slave do
     :link_state_handler,
     :raw_message_handler,
     :tick_ref,
+    :reopen_ref,
+    uart_opts: [],
+    managed_transport?: false,
+    uart_error_policy: :notify,
+    uart_reopen_ms: 1_000,
     link_address: 1,
     other_station_address: 0,
     dir: false,
@@ -163,7 +169,8 @@ defmodule IEC60870.CS101.Slave do
 
   @impl true
   def init(opts) do
-    transport = Keyword.fetch!(opts, :transport)
+    Telemetry.put_context(Keyword.get(opts, :telemetry_context))
+
     mode = Keyword.get(opts, :mode, :unbalanced)
     ll_params = Keyword.get(opts, :ll_params, %LinkLayerParameters{})
     al_params = Keyword.get(opts, :al_params, %AppLayerParameters{max_size_of_asdu: 249})
@@ -174,80 +181,112 @@ defmodule IEC60870.CS101.Slave do
     c2_size = Keyword.get(opts, :class_2_queue_size, 100)
     idle_timeout = Keyword.get(opts, :idle_timeout, ll_params.timeout_link_state)
     tick_interval = Keyword.get(opts, :tick_interval_ms, 20)
+    uart_opts = Keyword.get(opts, :uart_opts, [])
+    uart_error_policy = Keyword.get(opts, :uart_error_policy, :notify)
+    uart_reopen_ms = Keyword.get(opts, :uart_reopen_ms, 1_000)
 
-    transport =
-      case transport do
-        {IEC60870.CS101.Transport.VirtualBus, bus_pid} ->
-          IEC60870.CS101.Transport.VirtualBus.attach(bus_pid, self())
+    case init_transport(opts, uart_opts, :slave) do
+      {:ok, transport, managed?, tty} ->
+        transport_mod = elem(transport, 0)
 
-        other ->
-          other
-      end
+        Telemetry.execute(
+          [:iec60870, :cs101, :transport],
+          %{system_time: System.system_time()},
+          %{
+            protocol: :cs101,
+            role: :slave,
+            pid: self(),
+            transport: transport_mod,
+            stage: :attach,
+            result: :ok,
+            reason: nil
+          }
+        )
 
-    transport_mod = elem(transport, 0)
+        link_layer =
+          case mode do
+            :unbalanced ->
+              SecondaryUnbalanced.new(link_address, ll_params, idle_timeout)
 
-    Telemetry.execute(
-      [:iec60870, :cs101, :transport],
-      %{system_time: System.system_time()},
-      %{
-        protocol: :cs101,
-        role: :slave,
-        pid: self(),
-        transport: transport_mod,
-        stage: :attach,
-        result: :ok,
-        reason: nil
-      }
-    )
+            :balanced ->
+              balanced_opts = Keyword.take(opts, [:initiate_link, :auto_link_test])
 
-    link_layer =
-      case mode do
-        :unbalanced ->
-          SecondaryUnbalanced.new(link_address, ll_params, idle_timeout)
+              Balanced.new(
+                link_address,
+                other_station_address,
+                dir,
+                ll_params,
+                idle_timeout,
+                balanced_opts
+              )
+          end
 
-        :balanced ->
-          balanced_opts = Keyword.take(opts, [:initiate_link, :auto_link_test])
+        tick_ref = Process.send_after(self(), :tick, tick_interval)
 
-          Balanced.new(
-            link_address,
-            other_station_address,
-            dir,
-            ll_params,
-            idle_timeout,
-            balanced_opts
-          )
-      end
+        state = %__MODULE__{
+          transport: transport,
+          tty: tty,
+          uart_opts: uart_opts,
+          managed_transport?: managed?,
+          uart_error_policy: uart_error_policy,
+          uart_reopen_ms: uart_reopen_ms,
+          mode: mode,
+          ll_params: ll_params,
+          al_params: al_params,
+          link_layer: link_layer,
+          class_1_queue: Queue.new(c1_size),
+          class_2_queue: Queue.new(c2_size),
+          link_address: link_address,
+          other_station_address: other_station_address,
+          dir: dir,
+          owner: Keyword.get(opts, :owner),
+          interrogation_handler: Keyword.get(opts, :interrogation_handler),
+          counter_interrogation_handler: Keyword.get(opts, :counter_interrogation_handler),
+          read_handler: Keyword.get(opts, :read_handler),
+          clock_sync_handler: Keyword.get(opts, :clock_sync_handler),
+          reset_process_handler: Keyword.get(opts, :reset_process_handler),
+          delay_acquisition_handler: Keyword.get(opts, :delay_acquisition_handler),
+          reset_cu_handler: Keyword.get(opts, :reset_cu_handler),
+          asdu_handler: Keyword.get(opts, :asdu_handler),
+          is_ca_allowed_handler: Keyword.get(opts, :is_ca_allowed_handler),
+          link_state_handler: Keyword.get(opts, :link_state_handler),
+          raw_message_handler: Keyword.get(opts, :raw_message_handler),
+          tick_interval_ms: tick_interval,
+          tick_ref: tick_ref
+        }
 
-    tick_ref = Process.send_after(self(), :tick, tick_interval)
+        {:ok, state}
 
-    state = %__MODULE__{
-      transport: transport,
-      mode: mode,
-      ll_params: ll_params,
-      al_params: al_params,
-      link_layer: link_layer,
-      class_1_queue: Queue.new(c1_size),
-      class_2_queue: Queue.new(c2_size),
-      link_address: link_address,
-      other_station_address: other_station_address,
-      dir: dir,
-      owner: Keyword.get(opts, :owner),
-      interrogation_handler: Keyword.get(opts, :interrogation_handler),
-      counter_interrogation_handler: Keyword.get(opts, :counter_interrogation_handler),
-      read_handler: Keyword.get(opts, :read_handler),
-      clock_sync_handler: Keyword.get(opts, :clock_sync_handler),
-      reset_process_handler: Keyword.get(opts, :reset_process_handler),
-      delay_acquisition_handler: Keyword.get(opts, :delay_acquisition_handler),
-      reset_cu_handler: Keyword.get(opts, :reset_cu_handler),
-      asdu_handler: Keyword.get(opts, :asdu_handler),
-      is_ca_allowed_handler: Keyword.get(opts, :is_ca_allowed_handler),
-      link_state_handler: Keyword.get(opts, :link_state_handler),
-      raw_message_handler: Keyword.get(opts, :raw_message_handler),
-      tick_interval_ms: tick_interval,
-      tick_ref: tick_ref
-    }
+      {:error, reason} ->
+        {:stop, reason}
+    end
+  end
 
-    {:ok, state}
+  defp init_transport(opts, uart_opts, role) do
+    cond do
+      Keyword.has_key?(opts, :transport) ->
+        transport =
+          case Keyword.fetch!(opts, :transport) do
+            {IEC60870.CS101.Transport.VirtualBus, bus_pid} ->
+              IEC60870.CS101.Transport.VirtualBus.attach(bus_pid, self())
+
+            other ->
+              other
+          end
+
+        {:ok, transport, false, nil}
+
+      is_binary(Keyword.get(opts, :tty)) ->
+        tty = Keyword.fetch!(opts, :tty)
+
+        case Transport.UART.open(tty, Keyword.put(uart_opts, :role, role)) do
+          {:ok, transport} -> {:ok, transport, true, tty}
+          {:error, reason} -> {:error, reason}
+        end
+
+      true ->
+        _ = Keyword.fetch!(opts, :transport)
+    end
   end
 
   @impl true
@@ -353,13 +392,79 @@ defmodule IEC60870.CS101.Slave do
     {:noreply, handle_incoming_bytes(state, data)}
   end
 
+  def handle_info({:circuits_uart, port, {:error, reason}}, state) do
+    handle_uart_io_error(state, port, reason)
+  end
+
+  def handle_info(:reopen_uart, %{managed_transport?: true, transport: nil} = state) do
+    case Transport.UART.open(state.tty, Keyword.put(state.uart_opts, :role, :slave)) do
+      {:ok, transport} ->
+        {:noreply, %{state | transport: transport, reopen_ref: nil}}
+
+      {:error, _reason} ->
+        ref = Process.send_after(self(), :reopen_uart, state.uart_reopen_ms)
+        {:noreply, %{state | reopen_ref: ref}}
+    end
+  end
+
   def handle_info(:tick, state) do
-    state = step_link_layer(state)
+    state = if state.transport != nil, do: step_link_layer(state), else: state
     tick_ref = Process.send_after(self(), :tick, state.tick_interval_ms)
     {:noreply, %{state | tick_ref: tick_ref}}
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    if state.tick_ref, do: Process.cancel_timer(state.tick_ref)
+    if state.reopen_ref, do: Process.cancel_timer(state.reopen_ref)
+
+    if state.managed_transport? and state.transport != nil do
+      Transport.close(state.transport)
+    end
+
+    :ok
+  end
+
+  defp handle_uart_io_error(state, port, reason) do
+    transport_mod = if state.transport, do: elem(state.transport, 0), else: Transport.UART
+
+    Telemetry.execute(
+      [:iec60870, :cs101, :transport],
+      %{system_time: System.system_time()},
+      %{
+        protocol: :cs101,
+        role: :slave,
+        pid: self(),
+        transport: transport_mod,
+        port_name: state.tty || port,
+        stage: :io_error,
+        result: :error,
+        reason: reason
+      }
+    )
+
+    state = notify_link_state(state, state.link_address, :error)
+
+    if is_pid(state.owner) do
+      send(state.owner, {:iec60870_cs101_slave, self(), {:transport_error, reason}})
+    end
+
+    case state.uart_error_policy do
+      :stop ->
+        {:stop, {:uart_error, reason}, state}
+
+      :reopen when state.managed_transport? ->
+        if state.transport != nil, do: Transport.close(state.transport)
+        if state.reopen_ref, do: Process.cancel_timer(state.reopen_ref)
+        ref = Process.send_after(self(), :reopen_uart, state.uart_reopen_ms)
+        {:noreply, %{state | transport: nil, reopen_ref: ref}}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
 
   # ===========================================================================
   # Internal Logic
@@ -842,6 +947,8 @@ defmodule IEC60870.CS101.Slave do
       _ -> ca == 255
     end
   end
+
+  defp send_frames(%{transport: nil}, _frames), do: :ok
 
   defp send_frames(state, frames) do
     Enum.each(frames, fn frame ->

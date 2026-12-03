@@ -99,6 +99,7 @@ defmodule IEC60870.CS104.Slave do
     :connection_event_handler,
     :raw_message_handler,
     :is_ca_allowed_handler,
+    telemetry_context: %{},
     server_mode: :single_redundancy_group,
     max_low_prio_queue_size: 100,
     max_high_prio_queue_size: 100,
@@ -215,6 +216,7 @@ defmodule IEC60870.CS104.Slave do
 
   @impl true
   def init(opts) do
+    telemetry_context = IEC60870.Telemetry.put_context(Keyword.get(opts, :telemetry_context))
     tls_opts = Keyword.get(opts, :tls_opts)
     default_port = if tls_opts, do: 19998, else: 2404
     server_mode = Keyword.get(opts, :server_mode, :single_redundancy_group)
@@ -268,7 +270,8 @@ defmodule IEC60870.CS104.Slave do
       connection_request_handler: Keyword.get(opts, :connection_request_handler),
       connection_event_handler: Keyword.get(opts, :connection_event_handler),
       raw_message_handler: Keyword.get(opts, :raw_message_handler),
-      is_ca_allowed_handler: Keyword.get(opts, :is_ca_allowed_handler)
+      is_ca_allowed_handler: Keyword.get(opts, :is_ca_allowed_handler),
+      telemetry_context: telemetry_context
     }
 
     if Keyword.get(opts, :auto_start, true) do
@@ -805,7 +808,8 @@ defmodule IEC60870.CS104.Slave do
               delay_acquisition_handler: state.delay_acquisition_handler,
               asdu_handler: state.asdu_handler,
               raw_message_handler: state.raw_message_handler,
-              is_ca_allowed_handler: state.is_ca_allowed_handler
+              is_ca_allowed_handler: state.is_ca_allowed_handler,
+              telemetry_context: state.telemetry_context
             }
 
             {:ok, worker_pid} = ConnectionWorker.start(worker_cfg)
@@ -1105,6 +1109,7 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
 
   @impl true
   def init(cfg) do
+    Telemetry.put_context(Map.get(cfg, :telemetry_context))
     now = now_ms()
 
     state = %__MODULE__{

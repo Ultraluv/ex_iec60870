@@ -12,12 +12,16 @@ defmodule IEC60870.CS101.Transport do
   @doc """
   Sends raw bytes over a `{module, handle}` transport tuple.
   """
-  @spec send_data({module(), term()}, binary()) :: :ok | {:error, term()}
+  @spec send_data({module(), term()} | nil, binary()) :: :ok | {:error, term()}
+  def send_data(nil, data) when is_binary(data), do: {:error, :transport_closed}
+
   def send_data({mod, handle}, data) when is_atom(mod) and is_binary(data) do
     mod.send_data(handle, data)
   end
 
-  @spec close({module(), term()}) :: :ok
+  @spec close({module(), term()} | nil) :: :ok
+  def close(nil), do: :ok
+
   def close({mod, handle}) when is_atom(mod) do
     mod.close(handle)
   end
@@ -255,26 +259,39 @@ defmodule IEC60870.CS101.Transport.UART do
   Opens a `Circuits.UART` port with FT 1.2 framing defaults (even parity, 8 data bits, 1 stop bit).
   """
   def open(port_name, opts \\ []) do
-    uart_mod = Module.concat([Circuits, UART])
+    default_mod = Module.concat([Circuits, UART])
+    {uart_mod, clean_opts} = Keyword.pop(opts, :uart_module, default_mod)
+    {role, clean_opts} = Keyword.pop(clean_opts, :role)
     start_mono = System.monotonic_time()
 
     res =
       if Code.ensure_loaded?(uart_mod) do
-        {:ok, pid} = apply(uart_mod, :start_link, [])
-        speed = Keyword.get(opts, :speed, 9600)
-        parity = Keyword.get(opts, :parity, :even)
+        case apply(uart_mod, :start_link, []) do
+          {:ok, pid} ->
+            defaults = [
+              speed: 9600,
+              data_bits: 8,
+              stop_bits: 1,
+              parity: :even
+            ]
 
-        uart_opts = [
-          speed: speed,
-          data_bits: 8,
-          stop_bits: 1,
-          parity: parity,
-          active: true
-        ]
+            uart_opts =
+              defaults
+              |> Keyword.merge(clean_opts)
+              |> Keyword.put(:active, true)
 
-        case apply(uart_mod, :open, [pid, port_name, uart_opts]) do
-          :ok -> {:ok, {__MODULE__, pid}}
-          {:error, _} = err -> err
+            case apply(uart_mod, :open, [pid, port_name, uart_opts]) do
+              :ok ->
+                handle = if uart_mod == default_mod, do: pid, else: {uart_mod, pid}
+                {:ok, {__MODULE__, handle}}
+
+              {:error, _} = err ->
+                safe_stop_uart(uart_mod, pid)
+                err
+            end
+
+          {:error, _} = err ->
+            err
         end
       else
         {:error, :circuits_uart_not_available}
@@ -288,9 +305,7 @@ defmodule IEC60870.CS101.Transport.UART do
         {:error, r} -> {:error, r}
       end
 
-    IEC60870.Telemetry.execute(
-      [:iec60870, :cs101, :transport],
-      %{system_time: System.system_time(), duration: duration},
+    metadata =
       %{
         protocol: :cs101,
         transport: :uart,
@@ -299,24 +314,48 @@ defmodule IEC60870.CS101.Transport.UART do
         result: result,
         reason: reason
       }
+      |> maybe_put(:role, role)
+      |> maybe_put(:pid, if(role != nil, do: self()))
+
+    IEC60870.Telemetry.execute(
+      [:iec60870, :cs101, :transport],
+      %{system_time: System.system_time(), duration: duration},
+      metadata
     )
 
     res
   end
 
   @impl true
+  def send_data({uart_mod, uart_pid}, data)
+      when is_atom(uart_mod) and is_pid(uart_pid) and is_binary(data) do
+    apply(uart_mod, :write, [uart_pid, data])
+  end
+
   def send_data(uart_pid, data) when is_pid(uart_pid) and is_binary(data) do
     uart_mod = Module.concat([Circuits, UART])
     apply(uart_mod, :write, [uart_pid, data])
   end
 
   @impl true
+  def close({uart_mod, uart_pid}) when is_atom(uart_mod) and is_pid(uart_pid) do
+    do_close(uart_mod, uart_pid)
+  end
+
   def close(uart_pid) when is_pid(uart_pid) do
     uart_mod = Module.concat([Circuits, UART])
+    do_close(uart_mod, uart_pid)
+  end
 
-    if Code.ensure_loaded?(uart_mod) do
-      _ = apply(uart_mod, :close, [uart_pid])
-      _ = apply(uart_mod, :stop, [uart_pid])
+  defp do_close(uart_mod, uart_pid) do
+    if Code.ensure_loaded?(uart_mod) and Process.alive?(uart_pid) do
+      try do
+        _ = apply(uart_mod, :close, [uart_pid])
+      catch
+        :exit, _ -> :ok
+      end
+
+      safe_stop_uart(uart_mod, uart_pid)
     end
 
     IEC60870.Telemetry.execute(
@@ -333,4 +372,15 @@ defmodule IEC60870.CS101.Transport.UART do
 
     :ok
   end
+
+  defp safe_stop_uart(uart_mod, pid) do
+    try do
+      if Process.alive?(pid), do: apply(uart_mod, :stop, [pid])
+    catch
+      :exit, _ -> :ok
+    end
+  end
+
+  defp maybe_put(map, _key, nil), do: map
+  defp maybe_put(map, key, value), do: Map.put(map, key, value)
 end

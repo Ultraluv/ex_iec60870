@@ -22,6 +22,7 @@ defmodule IEC60870.CS101.Master do
 
   defstruct [
     :transport,
+    :tty,
     :mode,
     :ll_params,
     :al_params,
@@ -32,6 +33,13 @@ defmodule IEC60870.CS101.Master do
     :link_state_handler,
     :raw_message_handler,
     :tick_ref,
+    :auto_poll_ref,
+    :reopen_ref,
+    uart_opts: [],
+    managed_transport?: false,
+    uart_error_policy: :notify,
+    uart_reopen_ms: 1_000,
+    auto_poll_ms: nil,
     own_address: 0,
     slave_address: 1,
     dir: true,
@@ -99,9 +107,9 @@ defmodule IEC60870.CS101.Master do
     GenServer.call(master, {:is_channel_ready, slave_address})
   end
 
-  @spec send_link_layer_test_function(GenServer.server()) :: :ok
-  def send_link_layer_test_function(master) do
-    GenServer.call(master, :send_link_test)
+  @spec send_link_layer_test_function(GenServer.server(), non_neg_integer() | nil) :: :ok
+  def send_link_layer_test_function(master, slave_address \\ nil) do
+    GenServer.call(master, {:send_link_test, slave_address})
   end
 
   @spec send_asdu(GenServer.server(), ASDU.t(), non_neg_integer() | nil) :: :ok | {:error, term()}
@@ -109,29 +117,35 @@ defmodule IEC60870.CS101.Master do
     GenServer.call(master, {:send_asdu, asdu, slave_address})
   end
 
-  def send_interrogation_command(master, cot \\ :activation, ca, qoi \\ 20) do
+  def send_interrogation_command(master, cot \\ :activation, ca, qoi \\ 20, slave_address \\ nil) do
     io = SystemIO.interrogation_command(0, qoi)
-    send_process_command(master, cot, ca, io)
+    send_process_command(master, cot, ca, io, slave_address)
   end
 
-  def send_counter_interrogation_command(master, cot \\ :activation, ca, qcc \\ 5) do
+  def send_counter_interrogation_command(
+        master,
+        cot \\ :activation,
+        ca,
+        qcc \\ 5,
+        slave_address \\ nil
+      ) do
     io = SystemIO.counter_interrogation_command(0, qcc)
-    send_process_command(master, cot, ca, io)
+    send_process_command(master, cot, ca, io, slave_address)
   end
 
-  def send_read_command(master, ca, ioa) do
+  def send_read_command(master, ca, ioa, slave_address \\ nil) do
     io = SystemIO.read_command(ioa)
-    send_process_command(master, :request, ca, io)
+    send_process_command(master, :request, ca, io, slave_address)
   end
 
-  def send_clock_sync_command(master, ca, %CP56Time2a{} = new_time) do
+  def send_clock_sync_command(master, ca, %CP56Time2a{} = new_time, slave_address \\ nil) do
     io = SystemIO.clock_sync_command(0, new_time)
-    send_process_command(master, :activation, ca, io)
+    send_process_command(master, :activation, ca, io, slave_address)
   end
 
-  def send_test_command(master, ca) do
+  def send_test_command(master, ca, slave_address \\ nil) do
     io = SystemIO.test_command(0)
-    send_process_command(master, :activation, ca, io)
+    send_process_command(master, :activation, ca, io, slave_address)
   end
 
   def send_process_command(master, cot, ca, io, slave_address \\ nil) when is_struct(io) do
@@ -183,7 +197,8 @@ defmodule IEC60870.CS101.Master do
 
   @impl true
   def init(opts) do
-    transport = Keyword.fetch!(opts, :transport)
+    Telemetry.put_context(Keyword.get(opts, :telemetry_context))
+
     mode = Keyword.get(opts, :mode, :unbalanced)
     ll_params = Keyword.get(opts, :ll_params, %LinkLayerParameters{})
     al_params = Keyword.get(opts, :al_params, %AppLayerParameters{max_size_of_asdu: 249})
@@ -193,69 +208,111 @@ defmodule IEC60870.CS101.Master do
     queue_size = Keyword.get(opts, :queue_size, 100)
     idle_timeout = Keyword.get(opts, :idle_timeout, ll_params.timeout_link_state)
     tick_interval = Keyword.get(opts, :tick_interval_ms, 20)
+    auto_poll_ms = Keyword.get(opts, :auto_poll_ms)
+    uart_opts = Keyword.get(opts, :uart_opts, [])
+    uart_error_policy = Keyword.get(opts, :uart_error_policy, :notify)
+    uart_reopen_ms = Keyword.get(opts, :uart_reopen_ms, 1_000)
 
-    # If transport is a VirtualBus pid, attach this process
-    transport =
-      case transport do
-        {IEC60870.CS101.Transport.VirtualBus, bus_pid} ->
-          IEC60870.CS101.Transport.VirtualBus.attach(bus_pid, self())
+    case init_transport(opts, uart_opts, :master) do
+      {:ok, transport, managed?, tty} ->
+        transport_mod = elem(transport, 0)
 
-        other ->
-          other
-      end
+        Telemetry.execute(
+          [:iec60870, :cs101, :transport],
+          %{system_time: System.system_time()},
+          %{
+            protocol: :cs101,
+            role: :master,
+            pid: self(),
+            transport: transport_mod,
+            stage: :attach,
+            result: :ok,
+            reason: nil
+          }
+        )
 
-    transport_mod = elem(transport, 0)
+        link_layer =
+          case mode do
+            :unbalanced ->
+              pll = PrimaryUnbalanced.new(ll_params)
+              initial_slaves = Keyword.get(opts, :slaves, [])
 
-    Telemetry.execute(
-      [:iec60870, :cs101, :transport],
-      %{system_time: System.system_time()},
-      %{
-        protocol: :cs101,
-        role: :master,
-        pid: self(),
-        transport: transport_mod,
-        stage: :attach,
-        result: :ok,
-        reason: nil
-      }
-    )
+              Enum.reduce(initial_slaves, pll, fn addr, acc ->
+                PrimaryUnbalanced.add_slave(acc, addr)
+              end)
 
-    link_layer =
-      case mode do
-        :unbalanced ->
-          pll = PrimaryUnbalanced.new(ll_params)
-          initial_slaves = Keyword.get(opts, :slaves, [])
+            :balanced ->
+              balanced_opts = Keyword.take(opts, [:initiate_link, :auto_link_test])
+              Balanced.new(own_address, slave_address, dir, ll_params, idle_timeout, balanced_opts)
+          end
 
-          Enum.reduce(initial_slaves, pll, fn addr, acc ->
-            PrimaryUnbalanced.add_slave(acc, addr)
-          end)
+        tick_ref = Process.send_after(self(), :tick, tick_interval)
 
-        :balanced ->
-          balanced_opts = Keyword.take(opts, [:initiate_link, :auto_link_test])
-          Balanced.new(own_address, slave_address, dir, ll_params, idle_timeout, balanced_opts)
-      end
+        auto_poll_ref =
+          if mode == :unbalanced and is_integer(auto_poll_ms) and auto_poll_ms > 0 do
+            Process.send_after(self(), :auto_poll, auto_poll_ms)
+          else
+            nil
+          end
 
-    tick_ref = Process.send_after(self(), :tick, tick_interval)
+        state = %__MODULE__{
+          transport: transport,
+          tty: tty,
+          uart_opts: uart_opts,
+          managed_transport?: managed?,
+          uart_error_policy: uart_error_policy,
+          uart_reopen_ms: uart_reopen_ms,
+          mode: mode,
+          ll_params: ll_params,
+          al_params: al_params,
+          link_layer: link_layer,
+          user_data_queue: Queue.new(queue_size),
+          own_address: own_address,
+          slave_address: slave_address,
+          dir: dir,
+          owner: Keyword.get(opts, :owner),
+          asdu_handler: Keyword.get(opts, :asdu_handler),
+          link_state_handler: Keyword.get(opts, :link_state_handler),
+          raw_message_handler: Keyword.get(opts, :raw_message_handler),
+          tick_interval_ms: tick_interval,
+          tick_ref: tick_ref,
+          auto_poll_ms: auto_poll_ms,
+          auto_poll_ref: auto_poll_ref
+        }
 
-    state = %__MODULE__{
-      transport: transport,
-      mode: mode,
-      ll_params: ll_params,
-      al_params: al_params,
-      link_layer: link_layer,
-      user_data_queue: Queue.new(queue_size),
-      own_address: own_address,
-      slave_address: slave_address,
-      dir: dir,
-      owner: Keyword.get(opts, :owner),
-      asdu_handler: Keyword.get(opts, :asdu_handler),
-      link_state_handler: Keyword.get(opts, :link_state_handler),
-      raw_message_handler: Keyword.get(opts, :raw_message_handler),
-      tick_interval_ms: tick_interval,
-      tick_ref: tick_ref
-    }
+        {:ok, state}
 
-    {:ok, state}
+      {:error, reason} ->
+        {:stop, reason}
+    end
+  end
+
+  defp init_transport(opts, uart_opts, role) do
+    cond do
+      Keyword.has_key?(opts, :transport) ->
+        transport =
+          case Keyword.fetch!(opts, :transport) do
+            {IEC60870.CS101.Transport.VirtualBus, bus_pid} ->
+              IEC60870.CS101.Transport.VirtualBus.attach(bus_pid, self())
+
+            other ->
+              other
+          end
+
+        {:ok, transport, false, nil}
+
+      is_binary(Keyword.get(opts, :tty)) ->
+        tty = Keyword.fetch!(opts, :tty)
+
+        case Transport.UART.open(tty, Keyword.put(uart_opts, :role, role)) do
+          {:ok, transport} -> {:ok, transport, true, tty}
+          {:error, reason} -> {:error, reason}
+        end
+
+      true ->
+        # Preserves KeyError when neither :transport nor :tty is provided
+        _ = Keyword.fetch!(opts, :transport)
+    end
   end
 
   @impl true
@@ -309,14 +366,19 @@ defmodule IEC60870.CS101.Master do
     {:reply, not Queue.full?(state.user_data_queue), state}
   end
 
-  def handle_call(:send_link_test, _from, %{mode: :unbalanced} = state) do
-    pll = PrimaryUnbalanced.send_link_test(state.link_layer, state.slave_address)
+  def handle_call({:send_link_test, target_addr}, _from, %{mode: :unbalanced} = state) do
+    addr = target_addr || state.slave_address
+    pll = PrimaryUnbalanced.send_link_test(state.link_layer, addr)
     {:reply, :ok, step_link_layer(%{state | link_layer: pll})}
   end
 
-  def handle_call(:send_link_test, _from, %{mode: :balanced} = state) do
+  def handle_call({:send_link_test, _target_addr}, _from, %{mode: :balanced} = state) do
     bll = %{state.link_layer | send_link_test: true}
     {:reply, :ok, step_link_layer(%{state | link_layer: bll})}
+  end
+
+  def handle_call(:send_link_test, from, state) do
+    handle_call({:send_link_test, nil}, from, state)
   end
 
   def handle_call({:send_process_command, cot, ca, io, target_addr}, _from, state) do
@@ -401,13 +463,114 @@ defmodule IEC60870.CS101.Master do
     {:noreply, handle_incoming_bytes(state, data)}
   end
 
+  def handle_info({:circuits_uart, port, {:error, reason}}, state) do
+    handle_uart_io_error(state, port, reason)
+  end
+
+  def handle_info(:reopen_uart, %{managed_transport?: true, transport: nil} = state) do
+    case Transport.UART.open(state.tty, Keyword.put(state.uart_opts, :role, :master)) do
+      {:ok, transport} ->
+        {:noreply, %{state | transport: transport, reopen_ref: nil}}
+
+      {:error, _reason} ->
+        ref = Process.send_after(self(), :reopen_uart, state.uart_reopen_ms)
+        {:noreply, %{state | reopen_ref: ref}}
+    end
+  end
+
+  def handle_info(:auto_poll, %{mode: :unbalanced, auto_poll_ms: ms} = state)
+      when is_integer(ms) and ms > 0 do
+    pll =
+      Enum.reduce(state.link_layer.slave_order, state.link_layer, fn addr, acc ->
+        sc = Map.get(acc.slaves, addr)
+
+        if sc != nil and not sc.waiting_for_response and
+             PrimaryUnbalanced.is_channel_available?(acc, addr) do
+          PrimaryUnbalanced.request_class_2(acc, addr)
+        else
+          acc
+        end
+      end)
+
+    state = step_link_layer(%{state | link_layer: pll})
+    auto_poll_ref = Process.send_after(self(), :auto_poll, ms)
+    {:noreply, %{state | auto_poll_ref: auto_poll_ref}}
+  end
+
   def handle_info(:tick, state) do
-    state = step_link_layer(state)
+    state = if state.transport != nil, do: step_link_layer(state), else: state
     tick_ref = Process.send_after(self(), :tick, state.tick_interval_ms)
     {:noreply, %{state | tick_ref: tick_ref}}
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
+
+  @impl true
+  def terminate(_reason, state) do
+    if state.tick_ref, do: Process.cancel_timer(state.tick_ref)
+    if state.auto_poll_ref, do: Process.cancel_timer(state.auto_poll_ref)
+    if state.reopen_ref, do: Process.cancel_timer(state.reopen_ref)
+
+    if state.managed_transport? and state.transport != nil do
+      Transport.close(state.transport)
+    end
+
+    :ok
+  end
+
+  defp handle_uart_io_error(state, port, reason) do
+    transport_mod = if state.transport, do: elem(state.transport, 0), else: Transport.UART
+
+    Telemetry.execute(
+      [:iec60870, :cs101, :transport],
+      %{system_time: System.system_time()},
+      %{
+        protocol: :cs101,
+        role: :master,
+        pid: self(),
+        transport: transport_mod,
+        port_name: state.tty || port,
+        stage: :io_error,
+        result: :error,
+        reason: reason
+      }
+    )
+
+    addrs =
+      case state.mode do
+        :unbalanced ->
+          case state.link_layer.slave_order do
+            [] -> [state.slave_address]
+            list -> list
+          end
+
+        :balanced ->
+          [state.slave_address]
+      end
+
+    state =
+      Enum.reduce(addrs, state, fn addr, acc ->
+        notify_link_state(acc, addr, :error)
+      end)
+
+    if is_pid(state.owner) do
+      send(state.owner, {:iec60870_cs101_master, self(), {:transport_error, reason}})
+    end
+
+    case state.uart_error_policy do
+      :stop ->
+        {:stop, {:uart_error, reason}, state}
+
+      :reopen when state.managed_transport? ->
+        if state.transport != nil, do: Transport.close(state.transport)
+        if state.reopen_ref, do: Process.cancel_timer(state.reopen_ref)
+        ref = Process.send_after(self(), :reopen_uart, state.uart_reopen_ms)
+        {:noreply, %{state | transport: nil, reopen_ref: ref}}
+
+      _ ->
+        {:noreply, state}
+    end
+  end
 
   # ===========================================================================
   # Internal Logic
@@ -588,6 +751,8 @@ defmodule IEC60870.CS101.Master do
     send_frames(state2, frames_to_send)
     notify_link_states(state2, state_changes)
   end
+
+  defp send_frames(%{transport: nil}, _frames), do: :ok
 
   defp send_frames(state, frames) do
     Enum.each(frames, fn frame ->

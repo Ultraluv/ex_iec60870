@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.8
+
+### Added
+- **CS101 Unbalanced Multi-Slave Addressing & Auto-Polling**:
+  - Added optional `slave_address \\ nil` parameter to `CS101.Master.send_interrogation_command/5`, `send_counter_interrogation_command/5`, `send_read_command/4`, `send_clock_sync_command/4`, `send_test_command/3`, and `send_link_layer_test_function/2` to eliminate concurrent `use_slave_address/2` races.
+  - Added optional `auto_poll_ms` on `CS101.Master.start_link/1` for built-in backpressure-aware unbalanced polling across configured `slaves`.
+- **CS101 Managed UART Lifecycle**:
+  - `CS101.Master.start_link/1` and `CS101.Slave.start_link/1` now accept `tty:` and `uart_opts:` directly (preserving `transport: {mod, handle}` compatibility), handling `{:circuits_uart, ...}` data/errors internally, emitting `:io_error` telemetry and owner notifications, supporting configurable `uart_error_policy` (`:notify | :reopen | :stop`), and releasing the UART in `terminate/2`.
+- **Telemetry Context Passthrough**:
+  - Added optional `telemetry_context: map()` on `CS101.Master`, `CS101.Slave`, `CS104.Connection`, and `CS104.Slave` (propagated to client connection workers), merged underneath native library metadata so core keys cannot be overwritten.
+
 ## 0.1.7
 
 ### Added
