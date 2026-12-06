@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.9
+
+### Changed
+- **Opt-In Raw Frame Telemetry (`raw_message`)**:
+  - `[:iec60870, :cs104, :raw_message]` and `[:iec60870, :cs101, :raw_message]` are now disabled by default (`false`) for zero steady-state overhead, controlled at runtime via `IEC60870.Telemetry.set_raw_frame/1` and `IEC60870.Telemetry.set_raw_frame_owner/1` (auto-disables when the owner process exits). Metadata includes `direction`, `transport`, `bytes`, `redacted?: false`, `summary`, `pid`, and merged `telemetry_context`.
+
 ## 0.1.8
 
 ### Added

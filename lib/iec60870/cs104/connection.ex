@@ -466,11 +466,12 @@ defmodule IEC60870.CS104.Connection do
 
   def handle_info({transport_tag, socket, data}, %{socket: socket} = state)
       when transport_tag in [:tcp, :ssl] do
-    Telemetry.execute([:iec60870, :cs104, :raw_message], %{byte_size: byte_size(data)}, %{
-      pid: self(),
-      direction: :received,
-      bytes: data
-    })
+    Telemetry.raw_frame(
+      :cs104,
+      :received,
+      if(state.transport == :ssl, do: :tls, else: :tcp),
+      data
+    )
 
     if state.raw_message_handler do
       state.raw_message_handler.(self(), data, false)
@@ -1105,11 +1106,7 @@ defmodule IEC60870.CS104.Connection do
   end
 
   defp write_socket(state, bin) do
-    Telemetry.execute([:iec60870, :cs104, :raw_message], %{byte_size: byte_size(bin)}, %{
-      pid: self(),
-      direction: :sent,
-      bytes: bin
-    })
+    Telemetry.raw_frame(:cs104, :sent, if(state.transport == :ssl, do: :tls, else: :tcp), bin)
 
     if state.raw_message_handler do
       state.raw_message_handler.(self(), bin, true)

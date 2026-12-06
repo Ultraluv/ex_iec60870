@@ -526,11 +526,12 @@ defmodule IEC60870.CS101.Slave do
   end
 
   defp handle_incoming_bytes(state, data) do
-    Telemetry.execute([:iec60870, :cs101, :raw_message], %{byte_size: byte_size(data)}, %{
-      pid: self(),
-      direction: :received,
-      bytes: data
-    })
+    Telemetry.raw_frame(
+      :cs101,
+      :received,
+      if(match?({Transport.VirtualBus, _}, state.transport), do: :virtual, else: :uart),
+      data
+    )
 
     if state.raw_message_handler do
       state.raw_message_handler.(self(), data, false)
@@ -954,11 +955,12 @@ defmodule IEC60870.CS101.Slave do
     Enum.each(frames, fn frame ->
       case Frame.encode(frame, state.ll_params.address_length) do
         {:ok, bin} ->
-          Telemetry.execute([:iec60870, :cs101, :raw_message], %{byte_size: byte_size(bin)}, %{
-            pid: self(),
-            direction: :sent,
-            bytes: bin
-          })
+          Telemetry.raw_frame(
+            :cs101,
+            :sent,
+            if(match?({Transport.VirtualBus, _}, state.transport), do: :virtual, else: :uart),
+            bin
+          )
 
           if state.raw_message_handler do
             state.raw_message_handler.(self(), bin, true)

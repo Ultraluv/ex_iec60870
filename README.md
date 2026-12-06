@@ -31,7 +31,7 @@ Add `ex_iec60870` to your `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ex_iec60870, "~> 0.1.8"}
+    {:ex_iec60870, "~> 0.1.9"}
   ]
 end
 ```
@@ -177,7 +177,7 @@ file = TransparentFile.new(101, "config.xml", "<config/>")
 
 ### 5. Telemetry & Observability
 
-`ex_iec60870` emits structured telemetry events using `:telemetry` (see `IEC60870.Telemetry` for the full schema). All CS101/CS104 client and server `start_link/1` entrypoints also accept an optional flat `telemetry_context: %{...}` map merged underneath native library metadata (preserving native fields such as `:result`, `:stage`, and `:reason`):
+`ex_iec60870` emits structured telemetry events using `:telemetry` (see `IEC60870.Telemetry` for the full schema). All CS101/CS104 client and server `start_link/1` entrypoints also accept an optional flat `telemetry_context: %{...}` map merged underneath native library metadata (preserving native fields such as `:result`, `:stage`, and `:reason`). Raw wire frame events (`[:iec60870, :cs104 | :cs101, :raw_message]`) are disabled by default and can be enabled on demand via `IEC60870.Telemetry.set_raw_frame(true)` or bound to a local sniffer process with `IEC60870.Telemetry.set_raw_frame_owner(pid)`:
 
 ```elixir
 :telemetry.attach_many(

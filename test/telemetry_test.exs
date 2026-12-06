@@ -69,14 +69,18 @@ defmodule IEC60870.TelemetryTest do
     assert :ok = Connection.send_start_dt(conn)
     assert_receive {:iec60870_cs104, ^conn, {:connection_event, :startdt_con_received}}, 2000
 
-    # 2. Raw message event (sent or received STARTDT)
-    assert_receive {:telemetry_event, [:iec60870, :cs104, :raw_message], %{byte_size: size},
-                    %{direction: _dir}},
-                   2000
-
-    assert size > 0
+    refute_receive {:telemetry_event, [:iec60870, :cs104, :raw_message], _, _}
+    IEC60870.Telemetry.set_raw_frame_owner(self())
+    on_exit(fn -> IEC60870.Telemetry.set_raw_frame_owner(nil) end)
 
     assert :ok = Connection.send_interrogation_command(conn, :activation, 1, 20)
+
+    # 2. Raw message event (sent or received interrogation)
+    assert_receive {:telemetry_event, [:iec60870, :cs104, :raw_message], %{byte_size: size},
+                    %{direction: _dir, transport: :tcp, redacted?: false, bytes: bytes}},
+                   2000
+
+    assert size == byte_size(bytes) and size > 0
 
     # 3. ASDU event (e.g., activation_con, interrogated_by_station, activation_termination)
     assert_receive {:telemetry_event, [:iec60870, :cs104, :asdu], %{count: 1},

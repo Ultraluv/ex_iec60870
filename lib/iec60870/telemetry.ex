@@ -11,7 +11,8 @@ defmodule IEC60870.Telemetry do
   - `[:iec60870, :cs104, :raw_message]`
   - `[:iec60870, :cs101, :raw_message]`
     - Measurements: `%{byte_size: non_neg_integer()}`
-    - Metadata: `%{pid: pid(), direction: :sent | :received, bytes: binary()}`
+    - Metadata: `%{pid: pid(), direction: :sent | :received, transport: atom(), bytes: binary(), redacted?: false, summary: nil}`
+    - Disabled by default. Call `set_raw_frame(true)` to enable these events at runtime.
 
   ### ASDU Events:
   - `[:iec60870, :cs104, :asdu]`
@@ -119,5 +120,49 @@ defmodule IEC60870.Telemetry do
     else
       :ok
     end
+  end
+
+  @doc "Enables or disables raw frame telemetry for this library at runtime (default: false)."
+  def set_raw_frame(enabled) when is_boolean(enabled) do
+    :persistent_term.put({__MODULE__, :raw_frame}, enabled)
+  end
+
+  @doc "Enables raw frame telemetry while the given local capture process is alive."
+  def set_raw_frame_owner(owner) when is_pid(owner) and node(owner) == node() do
+    :persistent_term.put({__MODULE__, :raw_frame_owner}, owner)
+  end
+
+  def set_raw_frame_owner(nil) do
+    :persistent_term.erase({__MODULE__, :raw_frame_owner})
+    :ok
+  end
+
+  @doc false
+  def raw_frame_enabled? do
+    :persistent_term.get({__MODULE__, :raw_frame}, false) or
+      case :persistent_term.get({__MODULE__, :raw_frame_owner}, nil) do
+        nil -> false
+        pid -> Process.alive?(pid)
+      end
+  end
+
+  @doc false
+  def raw_frame(protocol, direction, transport, bytes) do
+    if raw_frame_enabled?() do
+      event = [:iec60870, protocol, :raw_message]
+      measurements = %{byte_size: byte_size(bytes)}
+
+      metadata = %{
+        direction: direction,
+        transport: transport,
+        bytes: bytes,
+        redacted?: false,
+        summary: nil
+      }
+
+      execute(event, measurements, Map.put(metadata, :pid, self()))
+    end
+
+    :ok
   end
 end
