@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.10
+
+### Added
+- **CS101 Balanced Master Bidirectional Reset Gate (`require_bidirectional_reset`)**:
+  - Added optional `require_bidirectional_reset: false` (default `false`) to CS101 balanced link layer, `CS101.Master`, and `CS101.Slave`.
+  - When enabled on a balanced Master, the link waits in `:pll_wait_remote_reset` after receiving ACK for its own `FC=0` until the remote station's `FC=0` is also received and acknowledged before reporting `:available` (`:bidirectional_reset_confirmed`) and transmitting queued business ASDUs.
+  - Reuses `ll_params.timeout_link_state` as the remote reset wait deadline, reporting `:error` with `reason: :remote_reset_timeout` (and `[:iec60870, :cs101, :timer]`) on timeout and clearing both directions on link re-initialization.
+
 ## 0.1.9
 
 ### Changed

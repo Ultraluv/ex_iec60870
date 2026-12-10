@@ -209,7 +209,8 @@ defmodule IEC60870.CS101.Slave do
               SecondaryUnbalanced.new(link_address, ll_params, idle_timeout)
 
             :balanced ->
-              balanced_opts = Keyword.take(opts, [:initiate_link, :auto_link_test])
+              balanced_opts =
+                Keyword.take(opts, [:initiate_link, :auto_link_test, :require_bidirectional_reset])
 
               Balanced.new(
                 link_address,
@@ -1040,7 +1041,7 @@ defmodule IEC60870.CS101.Slave do
       }
     )
 
-    if reason in [:ack_timeout, :retry_exhausted, :idle_timeout] do
+    if reason in [:ack_timeout, :retry_exhausted, :idle_timeout, :remote_reset_timeout] do
       Telemetry.execute(
         [:iec60870, :cs101, :timer],
         %{system_time: System.system_time(), retry_count: retry_count},

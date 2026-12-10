@@ -572,4 +572,147 @@ defmodule IEC60870.CS101Test do
     assert {:fixed_frame, %{fc: 0}, 1} = frame_fc0_b
     assert bll_path_b.next_fcb == true
   end
+
+  test "CS101 Balanced Master require_bidirectional_reset: waits for remote FC=0, gates business frames, and times out via timeout_link_state" do
+    alias IEC60870.CS101.LinkLayer.Balanced
+    alias IEC60870.LinkLayerParameters
+
+    ll_params = %LinkLayerParameters{use_single_char_ack: true, timeout_link_state: 500}
+    callbacks = %{handle_user_data: fn st, _ud -> st end}
+
+    pop_with_data = fn
+      [h | t] -> {h, t}
+      [] -> {nil, []}
+    end
+
+    # 1. With require_bidirectional_reset: true, Master completes its own FC=9 -> FC=0 -> ACK
+    master_bll =
+      Balanced.new(1, 1, true, ll_params, 5000, require_bidirectional_reset: true)
+
+    {master_bll, queue, [fc9], _} = Balanced.run(master_bll, [<<1, 2, 3>>], pop_with_data, 1000)
+    assert {:fixed_frame, %{fc: 9, dir: true, prm: true}, 1} = fc9
+
+    ctrl_fc11 = %{fc: 11, fcb_or_acd: false, fcv_or_dfc: false, prm: false, dir: false}
+
+    {master_bll, queue, [fc0], _} =
+      Balanced.handle_frame(master_bll, {:fixed_frame, ctrl_fc11, 1}, queue, callbacks, 1010)
+
+    assert {:fixed_frame, %{fc: 0, dir: true, prm: true}, 1} = fc0
+
+    # Slave ACKs Master's FC=0 -> Master MUST NOT report :available yet; enters :pll_wait_remote_reset
+    {master_bll, queue, [], ack_changes} =
+      Balanced.handle_frame(master_bll, :single_char_ack, queue, callbacks, 1020)
+
+    assert ack_changes == []
+    assert master_bll.primary_state == :pll_wait_remote_reset
+    assert master_bll.state != :available
+
+    # During wait interval: queued business frame MUST NOT be sent
+    {master_bll, queue, wait_frames, wait_changes} =
+      Balanced.run(master_bll, queue, pop_with_data, 1200)
+
+    assert wait_frames == []
+    assert wait_changes == []
+    assert queue == [<<1, 2, 3>>]
+
+    # Link management frames from Slave (FC=9) are still answered while waiting
+    ctrl_slave_fc9 = %{fc: 9, fcb_or_acd: false, fcv_or_dfc: false, prm: true, dir: false}
+
+    {master_bll, queue, [reply_fc11], _} =
+      Balanced.handle_frame(master_bll, {:fixed_frame, ctrl_slave_fc9, 1}, queue, callbacks, 1250)
+
+    assert {:fixed_frame, %{fc: 11, dir: true, prm: false}, 1} = reply_fc11
+
+    # Slave sends FC=0 -> Master ACKs, reports :available (:bidirectional_reset_confirmed), then sends queued business frame
+    ctrl_slave_fc0 = %{fc: 0, fcb_or_acd: false, fcv_or_dfc: false, prm: true, dir: false}
+
+    {master_bll, queue, [ack_to_slave], avail_changes} =
+      Balanced.handle_frame(master_bll, {:fixed_frame, ctrl_slave_fc0, 1}, queue, callbacks, 1300)
+
+    assert ack_to_slave == :single_char_ack
+    assert avail_changes == [{-1, :available}]
+    assert master_bll.primary_state == :pll_link_layers_available
+    assert master_bll.last_change_reason == :bidirectional_reset_confirmed
+
+    # Next run tick pops and sends the first business frame
+    {_master_bll, queue_after, [data_frame], _} =
+      Balanced.run(master_bll, queue, pop_with_data, 1310)
+
+    assert {:variable_frame, %{fc: 3, dir: true, prm: true, fcb_or_acd: true}, 1, <<1, 2, 3>>} =
+             data_frame
+
+    assert queue_after == []
+
+    # 2. If Slave never sends FC=0, waiting times out after ll_params.timeout_link_state (500ms)
+    #    with reason: :remote_reset_timeout and resets both directions for re-init
+    timeout_bll =
+      Balanced.new(1, 1, true, ll_params, 5000, require_bidirectional_reset: true)
+
+    {timeout_bll, _, [_], _} = Balanced.run(timeout_bll, [], pop_with_data, 2000)
+
+    {timeout_bll, _, [_], _} =
+      Balanced.handle_frame(timeout_bll, {:fixed_frame, ctrl_fc11, 1}, [], callbacks, 2010)
+
+    {timeout_bll, _, [], []} =
+      Balanced.handle_frame(timeout_bll, :single_char_ack, [], callbacks, 2020)
+
+    assert timeout_bll.primary_state == :pll_wait_remote_reset
+
+    # Exceed timeout_link_state (2020 + 501 = 2521)
+    {timeout_bll, _, [], timeout_changes} = Balanced.run(timeout_bll, [], pop_with_data, 2521)
+    assert timeout_changes == [{-1, :error}]
+    assert timeout_bll.last_change_reason == :remote_reset_timeout
+    assert timeout_bll.primary_state == :pll_idle
+    assert timeout_bll.remote_reset_received == false
+
+    # 3. Default (require_bidirectional_reset: false) becomes :available immediately on ACK
+    default_bll = Balanced.new(1, 1, true, ll_params, 5000)
+    {default_bll, _, [_], _} = Balanced.run(default_bll, [], pop_with_data, 3000)
+
+    {default_bll, _, [_], _} =
+      Balanced.handle_frame(default_bll, {:fixed_frame, ctrl_fc11, 1}, [], callbacks, 3010)
+
+    {default_bll, _, [], default_changes} =
+      Balanced.handle_frame(default_bll, :single_char_ack, [], callbacks, 3020)
+
+    assert default_changes == [{-1, :available}]
+    assert default_bll.primary_state == :pll_link_layers_available
+  end
+
+  test "CS101 Balanced Master require_bidirectional_reset: true interoperates end-to-end with Slave initiate_link: :after_remote_reset" do
+    alias IEC60870.LinkLayerParameters
+
+    {:ok, bus} = VirtualBus.start_link()
+
+    {:ok, slave} =
+      Slave.start_link(
+        transport: {VirtualBus, bus},
+        mode: :balanced,
+        link_address: 1,
+        other_station_address: 1,
+        dir: false,
+        initiate_link: :after_remote_reset,
+        owner: self(),
+        tick_interval_ms: 10
+      )
+
+    {:ok, master} =
+      Master.start_link(
+        transport: {VirtualBus, bus},
+        mode: :balanced,
+        own_address: 1,
+        slave_address: 1,
+        dir: true,
+        require_bidirectional_reset: true,
+        ll_params: %LinkLayerParameters{timeout_link_state: 2000},
+        owner: self(),
+        tick_interval_ms: 10
+      )
+
+    assert_receive {:iec60870_cs101_master, ^master, {:link_state, -1, :available}}, 2000
+    assert_receive {:iec60870_cs101_slave, ^slave, {:link_state, -1, :available}}, 2000
+
+    Master.stop(master)
+    Slave.stop(slave)
+  end
 end

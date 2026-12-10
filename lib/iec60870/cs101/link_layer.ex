@@ -1111,6 +1111,9 @@ defmodule IEC60870.CS101.LinkLayer do
       primary_state: :pll_idle,
       initiate_link: true,
       auto_link_test: true,
+      require_bidirectional_reset: false,
+      remote_reset_received: false,
+      wait_remote_reset_since: nil,
       expected_fcb: true,
       next_fcb: true,
       waiting_for_response: false,
@@ -1139,6 +1142,7 @@ defmodule IEC60870.CS101.LinkLayer do
       # passing `initiate_link: :after_remote_reset` waits for remote FC=0 first, then initiates FC=9 -> FC=0.
       initiate_link = Keyword.get(opts, :initiate_link, dir)
       auto_link_test = Keyword.get(opts, :auto_link_test, dir)
+      require_bidirectional_reset = Keyword.get(opts, :require_bidirectional_reset, false)
       initial_pstate = if initiate_link == true, do: :pll_idle, else: :pll_wait_remote_init
 
       %__MODULE__{
@@ -1149,6 +1153,7 @@ defmodule IEC60870.CS101.LinkLayer do
         idle_timeout: idle_timeout,
         initiate_link: initiate_link,
         auto_link_test: auto_link_test,
+        require_bidirectional_reset: require_bidirectional_reset,
         primary_state: initial_pstate,
         last_received_msg: nil
       }
@@ -1215,7 +1220,7 @@ defmodule IEC60870.CS101.LinkLayer do
 
       case frame do
         :single_char_ack ->
-          {bll1, changes} = handle_primary_ack(bll)
+          {bll1, changes} = handle_primary_ack(bll, now_ms)
           {bll1, app_state, [], changes}
 
         {:fixed_frame, %{prm: true} = ctrl, _addr} ->
@@ -1302,7 +1307,13 @@ defmodule IEC60870.CS101.LinkLayer do
             if now_ms - bll.last_send_time > bll.ll_params.timeout_for_ack do
               {bll1, changes} =
                 set_bll_state(
-                  %{bll | waiting_for_response: false, primary_state: reset_pstate(bll)},
+                  %{
+                    bll
+                    | waiting_for_response: false,
+                      remote_reset_received: false,
+                      wait_remote_reset_since: nil,
+                      primary_state: reset_pstate(bll)
+                  },
                   :error,
                   :ack_timeout
                 )
@@ -1312,14 +1323,29 @@ defmodule IEC60870.CS101.LinkLayer do
               {bll, app_state, [], []}
             end
           else
+            {bll1, changes} = complete_local_reset(bll, now_ms)
+            {bll1, app_state, [], changes}
+          end
+
+        :pll_wait_remote_reset ->
+          if bll.wait_remote_reset_since != nil and
+               now_ms - bll.wait_remote_reset_since > bll.ll_params.timeout_link_state do
             {bll1, changes} =
               set_bll_state(
-                %{bll | retry_count: 0, primary_state: :pll_link_layers_available},
-                :available,
-                :link_reset_confirmed
+                %{
+                  bll
+                  | waiting_for_response: false,
+                    remote_reset_received: false,
+                    wait_remote_reset_since: nil,
+                    primary_state: reset_pstate(bll)
+                },
+                :error,
+                :remote_reset_timeout
               )
 
             {bll1, app_state, [], changes}
+          else
+            {bll, app_state, [], []}
           end
 
         :pll_link_layers_available ->
@@ -1394,6 +1420,8 @@ defmodule IEC60870.CS101.LinkLayer do
                     | waiting_for_response: false,
                       last_sent_asdu_bin: nil,
                       send_link_test: false,
+                      remote_reset_received: false,
+                      wait_remote_reset_since: nil,
                       primary_state: reset_pstate(bll)
                   },
                   :error,
@@ -1468,6 +1496,7 @@ defmodule IEC60870.CS101.LinkLayer do
                 bll1 = %{
                   bll
                   | expected_fcb: true,
+                    remote_reset_received: true,
                     waiting_for_response: false,
                     primary_state: :pll_idle
                 }
@@ -1475,19 +1504,38 @@ defmodule IEC60870.CS101.LinkLayer do
                 {bll1, app_state, [secondary_ack(bll1)], []}
 
               :pll_wait_remote_init ->
-                bll1 = %{bll | expected_fcb: true, primary_state: :pll_link_layers_available}
+                bll1 = %{
+                  bll
+                  | expected_fcb: true,
+                    remote_reset_received: true,
+                    primary_state: :pll_link_layers_available
+                }
 
                 {bll2, changes} =
                   if bll.state != :available do
-                    set_bll_state(bll1, :available)
+                    set_bll_state(bll1, :available, :remote_reset)
                   else
                     {bll1, []}
                   end
 
                 {bll2, app_state, [secondary_ack(bll2)], changes}
 
+              :pll_wait_remote_reset ->
+                bll1 = %{
+                  bll
+                  | expected_fcb: true,
+                    remote_reset_received: true,
+                    wait_remote_reset_since: nil,
+                    primary_state: :pll_link_layers_available
+                }
+
+                {bll2, changes} =
+                  set_bll_state(bll1, :available, :bidirectional_reset_confirmed)
+
+                {bll2, app_state, [secondary_ack(bll2)], changes}
+
               _ ->
-                bll1 = %{bll | expected_fcb: true}
+                bll1 = %{bll | expected_fcb: true, remote_reset_received: true}
                 {bll1, app_state, [secondary_ack(bll1)], []}
             end
 
@@ -1568,7 +1616,7 @@ defmodule IEC60870.CS101.LinkLayer do
     defp handle_primary_message(bll, %{fc: fc}, now_ms) do
       case fc do
         0 ->
-          {bll1, changes} = handle_primary_ack(bll)
+          {bll1, changes} = handle_primary_ack(bll, now_ms)
           {bll1, [], changes}
 
         1 ->
@@ -1607,12 +1655,32 @@ defmodule IEC60870.CS101.LinkLayer do
 
             {bll1, [frame], changes}
           else
-            {bll1, changes} = set_bll_state(%{bll | primary_state: reset_pstate(bll)}, :error)
+            {bll1, changes} =
+              set_bll_state(
+                %{
+                  bll
+                  | remote_reset_received: false,
+                    wait_remote_reset_since: nil,
+                    primary_state: reset_pstate(bll)
+                },
+                :error
+              )
+
             {bll1, [], changes}
           end
 
         fc_err when fc_err in [8, 9] ->
-          {bll1, changes} = set_bll_state(%{bll | primary_state: reset_pstate(bll)}, :error)
+          {bll1, changes} =
+            set_bll_state(
+              %{
+                bll
+                | remote_reset_received: false,
+                  wait_remote_reset_since: nil,
+                  primary_state: reset_pstate(bll)
+              },
+              :error
+            )
+
           {bll1, [], changes}
 
         fc_not_impl when fc_not_impl in [14, 15] ->
@@ -1640,13 +1708,10 @@ defmodule IEC60870.CS101.LinkLayer do
       end
     end
 
-    defp handle_primary_ack(bll) do
+    defp handle_primary_ack(bll, now_ms) do
       case bll.primary_state do
         :pll_execute_reset_remote_link ->
-          set_bll_state(
-            %{bll | waiting_for_response: false, primary_state: :pll_link_layers_available},
-            :available
-          )
+          complete_local_reset(bll, now_ms)
 
         :pll_execute_service_send_confirm ->
           set_bll_state(
@@ -1665,6 +1730,37 @@ defmodule IEC60870.CS101.LinkLayer do
 
         _ ->
           {%{bll | waiting_for_response: false}, []}
+      end
+    end
+
+    defp complete_local_reset(bll, now_ms) do
+      if bll.require_bidirectional_reset and not bll.remote_reset_received do
+        bll1 = %{
+          bll
+          | waiting_for_response: false,
+            retry_count: 0,
+            wait_remote_reset_since: now_ms,
+            primary_state: :pll_wait_remote_reset
+        }
+
+        {bll1, []}
+      else
+        reason =
+          if bll.require_bidirectional_reset,
+            do: :bidirectional_reset_confirmed,
+            else: :link_reset_confirmed
+
+        set_bll_state(
+          %{
+            bll
+            | waiting_for_response: false,
+              retry_count: 0,
+              wait_remote_reset_since: nil,
+              primary_state: :pll_link_layers_available
+          },
+          :available,
+          reason
+        )
       end
     end
 

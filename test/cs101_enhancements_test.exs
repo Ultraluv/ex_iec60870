@@ -206,10 +206,12 @@ defmodule IEC60870.CS101EnhancementsTest do
       :ok = Slave.enqueue_user_data_class_1(s1, spont1)
       :ok = Slave.enqueue_user_data_class_1(s2, spont2)
 
-      assert_receive {:iec60870_cs101_master, ^master, {:asdu, 1, %ASDU{ca: 10, cot: :spontaneous}}},
+      assert_receive {:iec60870_cs101_master, ^master,
+                      {:asdu, 1, %ASDU{ca: 10, cot: :spontaneous}}},
                      2_000
 
-      assert_receive {:iec60870_cs101_master, ^master, {:asdu, 2, %ASDU{ca: 20, cot: :spontaneous}}},
+      assert_receive {:iec60870_cs101_master, ^master,
+                      {:asdu, 2, %ASDU{ca: 20, cot: :spontaneous}}},
                      2_000
 
       # Also check optional slave_address on remaining helper commands
@@ -324,7 +326,8 @@ defmodule IEC60870.CS101EnhancementsTest do
       asdu = ASDU.new(:spontaneous, 1, information_objects: [Monitoring.single_point(1, true, 0)])
       :ok = Slave.enqueue_user_data_class_1(slave, asdu)
 
-      assert_receive {:iec60870_cs101_master, ^master, {:asdu, 1, %ASDU{ca: 1, cot: :spontaneous}}},
+      assert_receive {:iec60870_cs101_master, ^master,
+                      {:asdu, 1, %ASDU{ca: 1, cot: :spontaneous}}},
                      2_000
 
       # Simulate UART I/O error on master and slave

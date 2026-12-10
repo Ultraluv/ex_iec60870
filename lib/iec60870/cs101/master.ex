@@ -66,6 +66,7 @@ defmodule IEC60870.CS101.Master do
   - `:dir` - `DIR` bit in balanced mode (default `true`)
   - `:initiate_link` - link initialization mode in balanced mode: `true`, `false`, or `:after_remote_reset` (default `dir`)
   - `:auto_link_test` - whether to send periodic `FC=2` link test on idle timeout in balanced mode (default `dir`)
+  - `:require_bidirectional_reset` - when `true` in balanced mode, waits for both local `FC=0` ACK and remote `FC=0` before becoming `:available` (default `false`; uses `ll_params.timeout_link_state` as wait timeout)
   - `:queue_size` - max ASDU queue size in balanced mode (default `100`)
   - `:owner` - PID to receive `{:iec60870_cs101_master, master_pid, event}` messages
   - `:asdu_handler` - `fn master_pid, slave_addr, asdu -> any() end`
@@ -242,7 +243,8 @@ defmodule IEC60870.CS101.Master do
               end)
 
             :balanced ->
-              balanced_opts = Keyword.take(opts, [:initiate_link, :auto_link_test])
+              balanced_opts =
+                Keyword.take(opts, [:initiate_link, :auto_link_test, :require_bidirectional_reset])
 
               Balanced.new(
                 own_address,
@@ -876,7 +878,7 @@ defmodule IEC60870.CS101.Master do
       }
     )
 
-    if reason in [:ack_timeout, :retry_exhausted, :idle_timeout] do
+    if reason in [:ack_timeout, :retry_exhausted, :idle_timeout, :remote_reset_timeout] do
       Telemetry.execute(
         [:iec60870, :cs101, :timer],
         %{system_time: System.system_time(), retry_count: retry_count},

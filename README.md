@@ -31,7 +31,7 @@ Add `ex_iec60870` to your `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ex_iec60870, "~> 0.1.9"}
+    {:ex_iec60870, "~> 0.1.10"}
   ]
 end
 ```
@@ -127,21 +127,23 @@ alias IEC60870.CS101.Transport.VirtualBus
 # In-memory virtual bus for testing or IPC
 {:ok, bus} = VirtualBus.start_link()
 
-# Balanced Slave (DIR = false)
+# Balanced Slave (DIR = false; optional `initiate_link: :after_remote_reset` for master-first bidirectional reset)
 {:ok, _slave} = Slave.start_link(
   transport: {VirtualBus, bus},
   mode: :balanced,
   link_address: 1,
-  dir: false
+  dir: false,
+  initiate_link: :after_remote_reset
 )
 
-# Balanced Master (DIR = true)
+# Balanced Master (DIR = true; optional `require_bidirectional_reset: true` waits for remote FC=0 before `:available`)
 {:ok, master} = Master.start_link(
   transport: {VirtualBus, bus},
   mode: :balanced,
   own_address: 1,
   slave_address: 1,
   dir: true,
+  require_bidirectional_reset: true,
   owner: self()
 )
 
