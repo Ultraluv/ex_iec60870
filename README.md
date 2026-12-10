@@ -31,7 +31,7 @@ Add `ex_iec60870` to your `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ex_iec60870, "~> 0.1.10"}
+    {:ex_iec60870, "~> 0.1.11"}
   ]
 end
 ```

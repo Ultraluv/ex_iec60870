@@ -715,4 +715,198 @@ defmodule IEC60870.CS101Test do
     Master.stop(master)
     Slave.stop(slave)
   end
+
+  test "CS101 Balanced FC=11, fixed-frame ACK, and FC=15 use other_station_address for 1-byte and 2-byte link addresses" do
+    alias IEC60870.CS101.LinkLayer.{Balanced, SecondaryUnbalanced}
+    alias IEC60870.LinkLayerParameters
+
+    callbacks = %{handle_user_data: fn st, _ud -> st end}
+
+    for addr_len <- [1, 2] do
+      ll_params_fixed_ack = %LinkLayerParameters{
+        address_length: addr_len,
+        use_single_char_ack: false
+      }
+
+      # Master own_address = 0, other_station_address = 1
+      master_bll = Balanced.new(0, 1, true, ll_params_fixed_ack)
+      # Slave link_address = 1, other_station_address = 0
+      slave_bll = Balanced.new(1, 0, false, ll_params_fixed_ack)
+
+      # 1. Master receives FC=9 from Slave -> replies FC=11 addressed to Slave (1)
+      ctrl_slave_fc9 = %{fc: 9, fcb_or_acd: false, fcv_or_dfc: false, prm: true, dir: false}
+
+      {_, _, [master_fc11], _} =
+        Balanced.handle_frame(
+          master_bll,
+          {:fixed_frame, ctrl_slave_fc9, 0},
+          %{},
+          callbacks,
+          1000
+        )
+
+      assert {:fixed_frame, %{fc: 11, dir: true, prm: false}, 1} = master_fc11
+      assert {:ok, master_fc11_bin} = Frame.encode(master_fc11, addr_len)
+
+      if addr_len == 2 do
+        assert master_fc11_bin == <<0x10, 0x8B, 0x01, 0x00, 0x8C, 0x16>>
+      end
+
+      assert {:ok, ^master_fc11} = Frame.decode(master_fc11_bin, addr_len)
+
+      # 2. Slave receives FC=9 from Master -> replies FC=11 addressed to Master (0)
+      ctrl_master_fc9 = %{fc: 9, fcb_or_acd: false, fcv_or_dfc: false, prm: true, dir: true}
+
+      {_, _, [slave_fc11], _} =
+        Balanced.handle_frame(
+          slave_bll,
+          {:fixed_frame, ctrl_master_fc9, 1},
+          %{},
+          callbacks,
+          1010
+        )
+
+      assert {:fixed_frame, %{fc: 11, dir: false, prm: false}, 0} = slave_fc11
+      assert {:ok, slave_fc11_bin} = Frame.encode(slave_fc11, addr_len)
+      assert {:ok, ^slave_fc11} = Frame.decode(slave_fc11_bin, addr_len)
+
+      # 3. With single-char ACK disabled, FC=0 reset replies fixed-frame ACK addressed to peer
+      ctrl_slave_fc0 = %{fc: 0, fcb_or_acd: false, fcv_or_dfc: false, prm: true, dir: false}
+
+      {_, _, [master_ack], _} =
+        Balanced.handle_frame(
+          master_bll,
+          {:fixed_frame, ctrl_slave_fc0, 0},
+          %{},
+          callbacks,
+          1020
+        )
+
+      assert {:fixed_frame, %{fc: 0, dir: true, prm: false}, 1} = master_ack
+      assert {:ok, master_ack_bin} = Frame.encode(master_ack, addr_len)
+      assert {:ok, ^master_ack} = Frame.decode(master_ack_bin, addr_len)
+
+      ctrl_master_fc0 = %{fc: 0, fcb_or_acd: false, fcv_or_dfc: false, prm: true, dir: true}
+
+      {_, _, [slave_ack], _} =
+        Balanced.handle_frame(
+          slave_bll,
+          {:fixed_frame, ctrl_master_fc0, 1},
+          %{},
+          callbacks,
+          1030
+        )
+
+      assert {:fixed_frame, %{fc: 0, dir: false, prm: false}, 0} = slave_ack
+      assert {:ok, slave_ack_bin} = Frame.encode(slave_ack, addr_len)
+      assert {:ok, ^slave_ack} = Frame.decode(slave_ack_bin, addr_len)
+
+      # 4. Unsupported FC -> FC=15 also uses other_station_address
+      ctrl_unsupported = %{fc: 7, fcb_or_acd: false, fcv_or_dfc: false, prm: true, dir: false}
+
+      {_, _, [master_fc15], _} =
+        Balanced.handle_frame(
+          master_bll,
+          {:fixed_frame, ctrl_unsupported, 0},
+          %{},
+          callbacks,
+          1040
+        )
+
+      assert {:fixed_frame, %{fc: 15, dir: true, prm: false}, 1} = master_fc15
+
+      # 5. With single-char ACK enabled, still sends :single_char_ack (0xE5)
+      ll_params_e5 = %LinkLayerParameters{address_length: addr_len, use_single_char_ack: true}
+      master_e5 = Balanced.new(0, 1, true, ll_params_e5)
+
+      {_, _, [:single_char_ack], _} =
+        Balanced.handle_frame(
+          master_e5,
+          {:fixed_frame, ctrl_slave_fc0, 0},
+          %{},
+          callbacks,
+          1050
+        )
+
+      # 6. Unbalanced secondary keeps replying with its own link address
+      unbal_sll = SecondaryUnbalanced.new(5, ll_params_fixed_ack)
+
+      unbal_cbs = %{
+        is_class_1_available: fn _ -> false end,
+        pop_class_1_data: fn st -> {nil, st} end,
+        pop_class_2_data: fn st -> {nil, st} end,
+        handle_user_data: fn st, _ud, _bcast -> st end,
+        reset_cu_received: fn st, _only_fcb -> st end
+      }
+
+      {_, _, [unbal_fc11], _} =
+        SecondaryUnbalanced.handle_frame(
+          unbal_sll,
+          {:fixed_frame, %{fc: 9, fcb_or_acd: false, fcv_or_dfc: false, prm: true, dir: false},
+           5},
+          %{},
+          unbal_cbs,
+          1060
+        )
+
+      assert {:fixed_frame, %{fc: 11, prm: false}, 5} = unbal_fc11
+    end
+  end
+
+  test "CS101 Balanced Master and Slave default to same-address link unless explicitly overridden" do
+    {:ok, bus} = VirtualBus.start_link()
+
+    # Slave with only link_address: 7 -> other_station_address defaults to 7
+    {:ok, slave_same} =
+      Slave.start_link(transport: {VirtualBus, bus}, mode: :balanced, link_address: 7, dir: false)
+
+    s_same_state = :sys.get_state(slave_same)
+    assert s_same_state.link_layer.address == 7
+    assert s_same_state.link_layer.other_station_address == 7
+    Slave.stop(slave_same)
+
+    # Slave with explicit other_station_address: 0 -> respects explicit 0
+    {:ok, slave_diff} =
+      Slave.start_link(
+        transport: {VirtualBus, bus},
+        mode: :balanced,
+        link_address: 7,
+        other_station_address: 0,
+        dir: false
+      )
+
+    s_diff_state = :sys.get_state(slave_diff)
+    assert s_diff_state.link_layer.address == 7
+    assert s_diff_state.link_layer.other_station_address == 0
+    Slave.stop(slave_diff)
+
+    # Master with only slave_address: 7 -> own_address defaults to 7
+    {:ok, master_same} =
+      Master.start_link(
+        transport: {VirtualBus, bus},
+        mode: :balanced,
+        slave_address: 7,
+        dir: true
+      )
+
+    m_same_state = :sys.get_state(master_same)
+    assert m_same_state.link_layer.address == 7
+    assert m_same_state.link_layer.other_station_address == 7
+    Master.stop(master_same)
+
+    # Master with explicit own_address: 0 -> respects explicit 0
+    {:ok, master_diff} =
+      Master.start_link(
+        transport: {VirtualBus, bus},
+        mode: :balanced,
+        own_address: 0,
+        slave_address: 7,
+        dir: true
+      )
+
+    m_diff_state = :sys.get_state(master_diff)
+    assert m_diff_state.link_layer.address == 0
+    assert m_diff_state.link_layer.other_station_address == 7
+    Master.stop(master_diff)
+  end
 end

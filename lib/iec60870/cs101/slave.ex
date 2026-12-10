@@ -175,7 +175,7 @@ defmodule IEC60870.CS101.Slave do
     ll_params = Keyword.get(opts, :ll_params, %LinkLayerParameters{})
     al_params = Keyword.get(opts, :al_params, %AppLayerParameters{max_size_of_asdu: 249})
     link_address = Keyword.get(opts, :link_address, 1)
-    other_station_address = Keyword.get(opts, :other_station_address, 0)
+    other_station_address = Keyword.get(opts, :other_station_address, link_address)
     dir = Keyword.get(opts, :dir, false)
     c1_size = Keyword.get(opts, :class_1_queue_size, 100)
     c2_size = Keyword.get(opts, :class_2_queue_size, 100)

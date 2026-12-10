@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.11
+
+### Fixed
+- **CS101 Balanced Secondary Reply Destination Address**:
+  - Use `other_station_address` (receiver's link address) instead of local `address` for `FC=11` (link status response), fixed-frame `FC=0` ACK (`use_single_char_ack: false`), and `FC=15` (service not implemented) in CS101 balanced link layer, matching IEC 60870-5-101 balanced address rules for both 1-byte and 2-byte link addresses.
+  - Default `other_station_address` to `link_address` in `CS101.Slave` and `own_address` to `slave_address` in `CS101.Master` unless explicitly overridden, preventing unexpected address `0` replies in single-address balanced links.
+
 ## 0.1.10
 
 ### Added

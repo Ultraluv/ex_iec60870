@@ -60,7 +60,7 @@ defmodule IEC60870.CS101.Master do
   - `:mode` - `:unbalanced` or `:balanced` (default `:unbalanced`)
   - `:ll_params` - `%IEC60870.LinkLayerParameters{}`
   - `:al_params` - `%IEC60870.AppLayerParameters{}`
-  - `:own_address` - own link layer address for balanced mode (default `0`)
+  - `:own_address` - own link layer address for balanced mode (defaults to `:slave_address`)
   - `:slave_address` - default target slave link address (default `1`)
   - `:slaves` - list of slave link addresses to register initially in unbalanced mode
   - `:dir` - `DIR` bit in balanced mode (default `true`)
@@ -203,8 +203,8 @@ defmodule IEC60870.CS101.Master do
     mode = Keyword.get(opts, :mode, :unbalanced)
     ll_params = Keyword.get(opts, :ll_params, %LinkLayerParameters{})
     al_params = Keyword.get(opts, :al_params, %AppLayerParameters{max_size_of_asdu: 249})
-    own_address = Keyword.get(opts, :own_address, 0)
     slave_address = Keyword.get(opts, :slave_address, 1)
+    own_address = Keyword.get(opts, :own_address, slave_address)
     dir = Keyword.get(opts, :dir, true)
     queue_size = Keyword.get(opts, :queue_size, 100)
     idle_timeout = Keyword.get(opts, :idle_timeout, ll_params.timeout_link_state)

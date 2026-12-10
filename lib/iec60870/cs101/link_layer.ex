@@ -1575,7 +1575,7 @@ defmodule IEC60870.CS101.LinkLayer do
                  fcb_or_acd: false,
                  fcv_or_dfc: false,
                  fc: Frame.fc_status_of_link_or_access_demand()
-               }, bll.address}
+               }, bll.other_station_address}
 
             {bll, app_state, [reply], []}
 
@@ -1588,7 +1588,7 @@ defmodule IEC60870.CS101.LinkLayer do
                  fcb_or_acd: false,
                  fcv_or_dfc: false,
                  fc: Frame.fc_service_not_implemented()
-               }, bll.address}
+               }, bll.other_station_address}
 
             {bll, app_state, [reply], []}
         end
@@ -1775,7 +1775,7 @@ defmodule IEC60870.CS101.LinkLayer do
            fcb_or_acd: false,
            fcv_or_dfc: false,
            fc: Frame.fc_ack()
-         }, bll.address}
+         }, bll.other_station_address}
       end
     end
 
