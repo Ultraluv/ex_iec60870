@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.12
+
+### Security & Reliability
+- **CS104 Slave Acceptor Crash Isolation & Non-Blocking TLS Handshake**:
+  - Replaced `spawn_link` with `spawn_monitor` for `IEC60870.CS104.Slave` accept loops, automatically respawning on unexpected exits and applying bounded backoff (`50ms..500ms`) on transient accept errors.
+  - Handled `:gen_tcp.controlling_process/2` and `:ssl.controlling_process/2` failures cleanly by closing the socket without crashing the acceptor or server.
+  - Offloaded `:ssl.handshake/2` from the accept loop into per-connection workers to prevent slow TLS clients from causing Head-of-Line blocking.
+- **CS104 Socket Backpressure & Receive Buffer Bounds**:
+  - Switched both `IEC60870.CS104.Slave` connection workers and `IEC60870.CS104.Connection` from `active: true` to `active: :once` with explicit `setopts` error handling.
+  - Added configurable `:max_buffer_bytes` (default `65_536`), emitting `[:iec60870, :cs104, :decode_error]` with `reason: :buffer_overflow` and closing the connection on overflow.
+- **CS104 Client Secure TLS Defaults**:
+  - Defaulted `IEC60870.CS104.Connection` TLS options to `verify: :verify_peer`, system CA certificates (`:public_key.cacerts_get/0`), and hostname SNI when `:verify` / `:cacerts` / `:cacertfile` are omitted, while preserving explicit `verify: :verify_none` overrides.
+
 ## 0.1.11
 
 ### Fixed

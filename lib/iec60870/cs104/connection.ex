@@ -49,6 +49,7 @@ defmodule IEC60870.CS104.Connection do
     :tick_ref,
     con_state: :idle,
     recv_buffer: <<>>,
+    max_buffer_bytes: 65_536,
     send_count: 0,
     receive_count: 0,
     unconfirmed_received_i_msgs: 0,
@@ -239,7 +240,8 @@ defmodule IEC60870.CS104.Connection do
       owner: Keyword.get(opts, :owner),
       connection_handler: Keyword.get(opts, :connection_handler),
       asdu_handler: Keyword.get(opts, :asdu_handler),
-      raw_message_handler: Keyword.get(opts, :raw_message_handler)
+      raw_message_handler: Keyword.get(opts, :raw_message_handler),
+      max_buffer_bytes: Keyword.get(opts, :max_buffer_bytes, 65_536)
     }
 
     if Keyword.get(opts, :auto_connect, false) do
@@ -479,42 +481,76 @@ defmodule IEC60870.CS104.Connection do
 
     buffer = state.recv_buffer <> data
 
-    case Frame.extract_frames(buffer) do
-      {:ok, frames, rest} ->
-        case process_frames(frames, %{state | recv_buffer: rest}) do
-          {:ok, new_state} ->
-            {:noreply, new_state}
+    if byte_size(buffer) > state.max_buffer_bytes do
+      Telemetry.execute(
+        [:iec60870, :cs104, :decode_error],
+        %{count: 1, byte_count: byte_size(buffer)},
+        %{
+          protocol: :cs104,
+          role: :client,
+          direction: :received,
+          pid: self(),
+          peer: {state.host, state.port},
+          stage: :frame_decode,
+          reason: :buffer_overflow
+        }
+      )
 
-          {:error, reason, new_state} ->
-            {:noreply,
-             do_close(new_state, :closed, %{
-               stage: :protocol,
-               result: :error,
-               reason: reason
-             })}
-        end
+      {:noreply,
+       do_close(state, :closed, %{
+         stage: :decode,
+         result: :error,
+         reason: {:protocol_error, :buffer_overflow}
+       })}
+    else
+      case Frame.extract_frames(buffer) do
+        {:ok, frames, rest} ->
+          case process_frames(frames, %{state | recv_buffer: rest}) do
+            {:ok, new_state} ->
+              case set_active_once(new_state) do
+                :ok ->
+                  {:noreply, new_state}
 
-      {:error, reason} ->
-        Telemetry.execute(
-          [:iec60870, :cs104, :decode_error],
-          %{count: 1, byte_count: byte_size(buffer)},
-          %{
-            protocol: :cs104,
-            role: :client,
-            direction: :received,
-            pid: self(),
-            peer: {state.host, state.port},
-            stage: :frame_decode,
-            reason: reason
-          }
-        )
+                {:error, reason} ->
+                  {:noreply,
+                   do_close(new_state, :closed, %{
+                     stage: :runtime,
+                     result: :error,
+                     reason: {:transport_error, reason}
+                   })}
+              end
 
-        {:noreply,
-         do_close(state, :closed, %{
-           stage: :decode,
-           result: :error,
-           reason: {:protocol_error, reason}
-         })}
+            {:error, reason, new_state} ->
+              {:noreply,
+               do_close(new_state, :closed, %{
+                 stage: :protocol,
+                 result: :error,
+                 reason: reason
+               })}
+          end
+
+        {:error, reason} ->
+          Telemetry.execute(
+            [:iec60870, :cs104, :decode_error],
+            %{count: 1, byte_count: byte_size(buffer)},
+            %{
+              protocol: :cs104,
+              role: :client,
+              direction: :received,
+              pid: self(),
+              peer: {state.host, state.port},
+              stage: :frame_decode,
+              reason: reason
+            }
+          )
+
+          {:noreply,
+           do_close(state, :closed, %{
+             stage: :decode,
+             result: :error,
+             reason: {:protocol_error, reason}
+           })}
+      end
     end
   end
 
@@ -640,7 +676,7 @@ defmodule IEC60870.CS104.Connection do
     char_host = to_charlist_host(state.host)
     timeout_ms = state.apci_params.t0 * 1000
 
-    base_opts = [:binary, active: true, packet: :raw, nodelay: true]
+    base_opts = [:binary, active: :once, packet: :raw, nodelay: true]
 
     bind_opts =
       if state.local_ip do
@@ -652,7 +688,7 @@ defmodule IEC60870.CS104.Connection do
 
     connect_res =
       if state.transport == :ssl do
-        ssl_opts = base_opts ++ bind_opts ++ state.tls_opts
+        ssl_opts = base_opts ++ bind_opts ++ resolve_tls_opts(char_host, state.tls_opts)
         :ssl.connect(char_host, state.port, ssl_opts, timeout_ms)
       else
         tcp_opts = base_opts ++ bind_opts
@@ -1264,6 +1300,62 @@ defmodule IEC60870.CS104.Connection do
     if is_pid(state.owner) do
       send(state.owner, {:iec60870_cs104, self(), {:asdu, asdu}})
     end
+  end
+
+  @doc false
+  def resolve_tls_opts(char_host, tls_opts) when is_list(tls_opts) do
+    opts =
+      if Keyword.has_key?(tls_opts, :verify) do
+        tls_opts
+      else
+        base = Keyword.put(tls_opts, :verify, :verify_peer)
+
+        if Keyword.has_key?(base, :cacerts) or Keyword.has_key?(base, :cacertfile) do
+          base
+        else
+          case system_cacerts() do
+            {:ok, certs} -> Keyword.put(base, :cacerts, certs)
+            :error -> base
+          end
+        end
+      end
+
+    if Keyword.has_key?(opts, :server_name_indication) do
+      opts
+    else
+      case :inet.parse_address(char_host) do
+        {:ok, _ip} ->
+          opts
+
+        {:error, _} ->
+          sni = :string.trim(char_host, :trailing, ~c".")
+          Keyword.put(opts, :server_name_indication, sni)
+      end
+    end
+  end
+
+  defp system_cacerts do
+    if Code.ensure_loaded?(:public_key) and function_exported?(:public_key, :cacerts_get, 0) do
+      try do
+        {:ok, :public_key.cacerts_get()}
+      rescue
+        _ -> :error
+      catch
+        _, _ -> :error
+      end
+    else
+      :error
+    end
+  end
+
+  defp set_active_once(%{socket: nil}), do: {:error, :closed}
+
+  defp set_active_once(%{transport: :ssl, socket: sock}) do
+    :ssl.setopts(sock, active: :once)
+  end
+
+  defp set_active_once(%{transport: :gen_tcp, socket: sock}) do
+    :inet.setopts(sock, active: :once)
   end
 
   defp to_charlist_host(host) when is_binary(host), do: String.to_charlist(host)

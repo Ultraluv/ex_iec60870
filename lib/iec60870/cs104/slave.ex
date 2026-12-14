@@ -85,6 +85,7 @@ defmodule IEC60870.CS104.Slave do
     :transport,
     :listen_socket,
     :acceptor_pid,
+    :acceptor_ref,
     :apci_params,
     :al_params,
     :owner,
@@ -104,6 +105,7 @@ defmodule IEC60870.CS104.Slave do
     max_low_prio_queue_size: 100,
     max_high_prio_queue_size: 100,
     max_open_connections: 100,
+    max_buffer_bytes: 65_536,
     allow_test_command_104: false,
     redundancy_groups: [],
     queues: %{},
@@ -257,6 +259,7 @@ defmodule IEC60870.CS104.Slave do
       max_low_prio_queue_size: Keyword.get(opts, :max_low_prio_queue_size, 100),
       max_high_prio_queue_size: Keyword.get(opts, :max_high_prio_queue_size, 100),
       max_open_connections: Keyword.get(opts, :max_open_connections, 100),
+      max_buffer_bytes: Keyword.get(opts, :max_buffer_bytes, 65_536),
       allow_test_command_104: Keyword.get(opts, :allow_test_command_104, false),
       redundancy_groups: r_groups,
       queues: queues,
@@ -589,6 +592,18 @@ defmodule IEC60870.CS104.Slave do
     {:noreply, state}
   end
 
+  def handle_info(
+        {:DOWN, ref, :process, pid, reason},
+        %{acceptor_pid: pid, acceptor_ref: ref} = state
+      ) do
+    if reason != :normal and state.listen_socket != nil do
+      {new_pid, new_ref} = spawn_acceptor(self(), state.listen_socket, state.transport)
+      {:noreply, %{state | acceptor_pid: new_pid, acceptor_ref: new_ref}}
+    else
+      {:noreply, %{state | acceptor_pid: nil, acceptor_ref: nil}}
+    end
+  end
+
   def handle_info({:DOWN, _ref, :process, pid, down_reason}, state) do
     case Map.pop(state.connections, pid) do
       {nil, _} ->
@@ -689,24 +704,34 @@ defmodule IEC60870.CS104.Slave do
               p
           end
 
-        parent = self()
-        transport = state.transport
+        {acceptor_pid, acceptor_ref} = spawn_acceptor(self(), lsocket, state.transport)
 
-        acceptor_pid =
-          spawn_link(fn ->
-            accept_loop(parent, lsocket, transport)
-          end)
-
-        {:ok, %{state | listen_socket: lsocket, port: actual_port, acceptor_pid: acceptor_pid}}
+        {:ok,
+         %{
+           state
+           | listen_socket: lsocket,
+             port: actual_port,
+             acceptor_pid: acceptor_pid,
+             acceptor_ref: acceptor_ref
+         }}
 
       {:error, reason} ->
         {:error, reason}
     end
   end
 
+  defp spawn_acceptor(parent, lsocket, transport) do
+    spawn_monitor(fn ->
+      accept_loop(parent, lsocket, transport, 50)
+    end)
+  end
+
   defp do_stop_listen(state) do
+    if state.acceptor_ref do
+      Process.demonitor(state.acceptor_ref, [:flush])
+    end
+
     if state.acceptor_pid do
-      Process.unlink(state.acceptor_pid)
       Process.exit(state.acceptor_pid, :kill)
     end
 
@@ -721,45 +746,44 @@ defmodule IEC60870.CS104.Slave do
       ConnectionWorker.deactivate_and_close(pid)
     end)
 
-    %{state | listen_socket: nil, acceptor_pid: nil, connections: %{}}
+    %{state | listen_socket: nil, acceptor_pid: nil, acceptor_ref: nil, connections: %{}}
   end
 
-  defp accept_loop(parent, lsocket, :gen_tcp) do
+  defp accept_loop(parent, lsocket, :gen_tcp, backoff_ms) do
     case :gen_tcp.accept(lsocket) do
       {:ok, client_socket} ->
-        :ok = :gen_tcp.controlling_process(client_socket, parent)
-        send(parent, {:accepted, client_socket})
-        accept_loop(parent, lsocket, :gen_tcp)
+        case :gen_tcp.controlling_process(client_socket, parent) do
+          :ok -> send(parent, {:accepted, client_socket})
+          {:error, _} -> :gen_tcp.close(client_socket)
+        end
+
+        accept_loop(parent, lsocket, :gen_tcp, 50)
 
       {:error, :closed} ->
         :ok
 
       {:error, _} ->
-        Process.sleep(20)
-        accept_loop(parent, lsocket, :gen_tcp)
+        Process.sleep(backoff_ms)
+        accept_loop(parent, lsocket, :gen_tcp, min(backoff_ms * 2, 500))
     end
   end
 
-  defp accept_loop(parent, lsocket, :ssl) do
+  defp accept_loop(parent, lsocket, :ssl, backoff_ms) do
     case :ssl.transport_accept(lsocket) do
       {:ok, tls_socket} ->
-        case :ssl.handshake(tls_socket, 10_000) do
-          {:ok, ssl_sock} ->
-            :ok = :ssl.controlling_process(ssl_sock, parent)
-            send(parent, {:accepted, ssl_sock})
-
-          _ ->
-            :ssl.close(tls_socket)
+        case :ssl.controlling_process(tls_socket, parent) do
+          :ok -> send(parent, {:accepted, tls_socket})
+          {:error, _} -> :ssl.close(tls_socket)
         end
 
-        accept_loop(parent, lsocket, :ssl)
+        accept_loop(parent, lsocket, :ssl, 50)
 
       {:error, :closed} ->
         :ok
 
       {:error, _} ->
-        Process.sleep(20)
-        accept_loop(parent, lsocket, :ssl)
+        Process.sleep(backoff_ms)
+        accept_loop(parent, lsocket, :ssl, min(backoff_ms * 2, 500))
     end
   end
 
@@ -809,50 +833,61 @@ defmodule IEC60870.CS104.Slave do
               asdu_handler: state.asdu_handler,
               raw_message_handler: state.raw_message_handler,
               is_ca_allowed_handler: state.is_ca_allowed_handler,
-              telemetry_context: state.telemetry_context
+              telemetry_context: state.telemetry_context,
+              max_buffer_bytes: state.max_buffer_bytes
             }
 
             {:ok, worker_pid} = ConnectionWorker.start(worker_cfg)
-            Process.monitor(worker_pid)
+            mon_ref = Process.monitor(worker_pid)
 
-            case state.transport do
-              :ssl -> :ssl.controlling_process(client_socket, worker_pid)
-              :gen_tcp -> :gen_tcp.controlling_process(client_socket, worker_pid)
-            end
-
-            send(worker_pid, :socket_ready)
-
-            {queue_key, queues} =
-              case queue_key_or_fun do
-                :per_connection ->
-                  qkey = {:conn, worker_pid}
-                  {qkey, Map.put(state.queues, qkey, new_queue_pair())}
-
-                qkey ->
-                  {qkey, state.queues}
+            transfer_res =
+              case state.transport do
+                :ssl -> :ssl.controlling_process(client_socket, worker_pid)
+                :gen_tcp -> :gen_tcp.controlling_process(client_socket, worker_pid)
               end
 
-            conn_entry = %{
-              peer: peer_info,
-              queue_key: queue_key,
-              active: false
-            }
+            case transfer_res do
+              :ok ->
+                send(worker_pid, :socket_ready)
 
-            new_state = %{
-              state
-              | queues: queues,
-                connections: Map.put(state.connections, worker_pid, conn_entry)
-            }
+                {queue_key, queues} =
+                  case queue_key_or_fun do
+                    :per_connection ->
+                      qkey = {:conn, worker_pid}
+                      {qkey, Map.put(state.queues, qkey, new_queue_pair())}
 
-            notify_conn_event(new_state, worker_pid, :opened, %{}, %{
-              stage: :tcp_accept,
-              result: :ok,
-              reason: nil,
-              previous_state: :idle,
-              state: :stopped
-            })
+                    qkey ->
+                      {qkey, state.queues}
+                  end
 
-            new_state
+                conn_entry = %{
+                  peer: peer_info,
+                  queue_key: queue_key,
+                  active: false
+                }
+
+                new_state = %{
+                  state
+                  | queues: queues,
+                    connections: Map.put(state.connections, worker_pid, conn_entry)
+                }
+
+                notify_conn_event(new_state, worker_pid, :opened, %{}, %{
+                  stage: :tcp_accept,
+                  result: :ok,
+                  reason: nil,
+                  previous_state: :idle,
+                  state: :stopped
+                })
+
+                new_state
+
+              {:error, _reason} ->
+                Process.demonitor(mon_ref, [:flush])
+                close_socket(state.transport, client_socket)
+                ConnectionWorker.deactivate_and_close(worker_pid)
+                state
+            end
 
           :reject ->
             emit_server_conn_telemetry(nil, peer_info, nil, :rejected, %{}, %{
@@ -1088,6 +1123,7 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
     active: false,
     con_state: :stopped,
     recv_buffer: <<>>,
+    max_buffer_bytes: 65_536,
     send_count: 0,
     receive_count: 0,
     unconfirmed_received_i_msgs: 0,
@@ -1130,6 +1166,7 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
       asdu_handler: cfg.asdu_handler,
       raw_message_handler: cfg.raw_message_handler,
       is_ca_allowed_handler: cfg.is_ca_allowed_handler,
+      max_buffer_bytes: Map.get(cfg, :max_buffer_bytes, 65_536),
       next_t3_timeout: now + cfg.apci_params.t3 * 1000
     }
 
@@ -1166,14 +1203,46 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
   end
 
   @impl true
-  def handle_info(:socket_ready, state) do
-    case state.transport do
-      :ssl -> :ssl.setopts(state.socket, active: true)
-      :gen_tcp -> :inet.setopts(state.socket, active: true)
-    end
+  def handle_info(:socket_ready, %{transport: :ssl} = state) do
+    case :ssl.handshake(state.socket, 10_000) do
+      {:ok, ssl_sock} ->
+        state = %{state | socket: ssl_sock}
 
-    tick_ref = Process.send_after(self(), :tick, 50)
-    {:noreply, %{state | tick_ref: tick_ref}}
+        case set_active_once(state) do
+          :ok ->
+            tick_ref = Process.send_after(self(), :tick, 50)
+            {:noreply, %{state | tick_ref: tick_ref}}
+
+          {:error, reason} ->
+            stop_worker(state, %{
+              stage: :runtime,
+              result: :error,
+              reason: {:transport_error, reason}
+            })
+        end
+
+      {:error, reason} ->
+        stop_worker(state, %{
+          stage: :tls_handshake,
+          result: :error,
+          reason: {:tls_handshake_failed, reason}
+        })
+    end
+  end
+
+  def handle_info(:socket_ready, state) do
+    case set_active_once(state) do
+      :ok ->
+        tick_ref = Process.send_after(self(), :tick, 50)
+        {:noreply, %{state | tick_ref: tick_ref}}
+
+      {:error, reason} ->
+        stop_worker(state, %{
+          stage: :runtime,
+          result: :error,
+          reason: {:transport_error, reason}
+        })
+    end
   end
 
   def handle_info({:internal_send_asdu, asdu}, state) do
@@ -1213,43 +1282,76 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
 
     buffer = state.recv_buffer <> data
 
-    case Frame.extract_frames(buffer) do
-      {:ok, frames, rest} ->
-        case process_frames(frames, %{state | recv_buffer: rest}) do
-          {:ok, state1} ->
-            case flush_queues(state1) do
-              {:ok, state2} ->
-                {:noreply, state2}
+    if byte_size(buffer) > state.max_buffer_bytes do
+      Telemetry.execute(
+        [:iec60870, :cs104, :decode_error],
+        %{count: 1, byte_count: byte_size(buffer)},
+        %{
+          protocol: :cs104,
+          role: :server,
+          direction: :received,
+          pid: self(),
+          server_pid: state.slave,
+          peer: state.peer,
+          stage: :frame_decode,
+          reason: :buffer_overflow
+        }
+      )
 
-              {:error, reason, state2} ->
-                stop_worker(state2, %{
-                  stage: :runtime,
-                  result: :error,
-                  reason: {:transport_error, reason}
-                })
-            end
+      stop_worker(state, %{
+        stage: :decode,
+        result: :error,
+        reason: {:protocol_error, :buffer_overflow}
+      })
+    else
+      case Frame.extract_frames(buffer) do
+        {:ok, frames, rest} ->
+          case process_frames(frames, %{state | recv_buffer: rest}) do
+            {:ok, state1} ->
+              case flush_queues(state1) do
+                {:ok, state2} ->
+                  case set_active_once(state2) do
+                    :ok ->
+                      {:noreply, state2}
 
-          {:error, reason, state1} ->
-            stop_worker(state1, %{stage: :protocol, result: :error, reason: reason})
-        end
+                    {:error, reason} ->
+                      stop_worker(state2, %{
+                        stage: :runtime,
+                        result: :error,
+                        reason: {:transport_error, reason}
+                      })
+                  end
 
-      {:error, reason} ->
-        Telemetry.execute(
-          [:iec60870, :cs104, :decode_error],
-          %{count: 1, byte_count: byte_size(buffer)},
-          %{
-            protocol: :cs104,
-            role: :server,
-            direction: :received,
-            pid: self(),
-            server_pid: state.slave,
-            peer: state.peer,
-            stage: :frame_decode,
-            reason: reason
-          }
-        )
+                {:error, reason, state2} ->
+                  stop_worker(state2, %{
+                    stage: :runtime,
+                    result: :error,
+                    reason: {:transport_error, reason}
+                  })
+              end
 
-        stop_worker(state, %{stage: :decode, result: :error, reason: {:protocol_error, reason}})
+            {:error, reason, state1} ->
+              stop_worker(state1, %{stage: :protocol, result: :error, reason: reason})
+          end
+
+        {:error, reason} ->
+          Telemetry.execute(
+            [:iec60870, :cs104, :decode_error],
+            %{count: 1, byte_count: byte_size(buffer)},
+            %{
+              protocol: :cs104,
+              role: :server,
+              direction: :received,
+              pid: self(),
+              server_pid: state.slave,
+              peer: state.peer,
+              stage: :frame_decode,
+              reason: reason
+            }
+          )
+
+          stop_worker(state, %{stage: :decode, result: :error, reason: {:protocol_error, reason}})
+      end
     end
   end
 
@@ -2084,6 +2186,16 @@ defmodule IEC60870.CS104.Slave.ConnectionWorker do
     end
 
     %{state | socket: nil, tick_ref: nil}
+  end
+
+  defp set_active_once(%{socket: nil}), do: {:error, :closed}
+
+  defp set_active_once(%{transport: :ssl, socket: sock}) do
+    :ssl.setopts(sock, active: :once)
+  end
+
+  defp set_active_once(%{transport: :gen_tcp, socket: sock}) do
+    :inet.setopts(sock, active: :once)
   end
 
   defp now_ms, do: System.monotonic_time(:millisecond)
