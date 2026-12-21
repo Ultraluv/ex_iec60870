@@ -63,7 +63,9 @@ defmodule IEC60870.Issue32Test do
           "-nodes",
           "-subj",
           "/CN=localhost"
-        ], stderr_to_stdout: true)
+        ],
+        stderr_to_stdout: true
+      )
 
     {:ok, slave} =
       Slave.start_link(

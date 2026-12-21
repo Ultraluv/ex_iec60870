@@ -280,4 +280,169 @@ defmodule IEC60870.CS101.Frame do
       {:error, {:sync_error, bad_byte}, rest}
     end
   end
+
+  @doc """
+  Continuously extracts all valid FT 1.2 frames from a stream buffer given `address_length`.
+
+  Unlike `extract_frames/2`, this function never stops on invalid bytes or corrupted frames:
+  on any invalid start byte, invalid header, or failed decode it records the error and
+  advances by 1 byte to resynchronize without swallowing overlapping valid frames.
+
+  It stops only when the buffer is empty or the remaining prefix is a valid incomplete frame
+  candidate waiting for more bytes.
+
+  Returns `{frames, errors, remaining_buffer}`.
+  """
+  @spec extract_stream(binary(), 0..2) :: {[t()], [term()], binary()}
+  def extract_stream(buffer, addr_len \\ 1) when is_binary(buffer) and addr_len in 0..2 do
+    do_extract_stream(buffer, addr_len, [], [])
+  end
+
+  @doc """
+  Recovers valid complete frames hidden behind a stale incomplete frame candidate
+  (for example a spurious `0x68 L L 0x68` header that will never complete).
+
+  Advances past the stale leading byte(s) and scans for complete frames. When
+  `allow_single_char_ack?` is `false`, bare `0xE5` bytes inside a stale incomplete
+  candidate are not promoted to `:single_char_ack`.
+
+  Returns `{frames, errors, remaining_buffer}`.
+  """
+  @spec recover_stale_buffer(binary(), 0..2, boolean()) :: {[t()], [term()], binary()}
+  def recover_stale_buffer(buffer, addr_len \\ 1, allow_single_char_ack? \\ true)
+      when is_binary(buffer) and addr_len in 0..2 and is_boolean(allow_single_char_ack?) do
+    do_recover_stale(buffer, addr_len, allow_single_char_ack?, [])
+  end
+
+  defp do_recover_stale(<<>>, _addr_len, _allow_e5?, errors_acc) do
+    {[], Enum.reverse(errors_acc), <<>>}
+  end
+
+  defp do_recover_stale(<<_stale::8, tail::binary>> = buf, addr_len, allow_e5?, errors_acc) do
+    {frames, errs, rest} = do_extract_stream(tail, addr_len, [], [], allow_e5?)
+    merged_errors = Enum.reverse(errs) ++ [:stale_incomplete_frame | errors_acc]
+
+    cond do
+      frames != [] ->
+        {frames, Enum.reverse(merged_errors), rest}
+
+      rest != <<>> and byte_size(rest) < byte_size(buf) ->
+        do_recover_stale(rest, addr_len, allow_e5?, merged_errors)
+
+      true ->
+        {[], Enum.reverse(merged_errors), <<>>}
+    end
+  end
+
+  defp do_extract_stream(buf, addr_len, frames_acc, errors_acc, allow_e5? \\ true)
+
+  defp do_extract_stream(<<>>, _addr_len, frames_acc, errors_acc, _allow_e5?) do
+    {Enum.reverse(frames_acc), Enum.reverse(errors_acc), <<>>}
+  end
+
+  defp do_extract_stream(<<0xE5, rest::binary>>, addr_len, frames_acc, errors_acc, true) do
+    do_extract_stream(rest, addr_len, [:single_char_ack | frames_acc], errors_acc, true)
+  end
+
+  defp do_extract_stream(<<0xE5, rest::binary>>, addr_len, frames_acc, errors_acc, false) do
+    do_extract_stream(rest, addr_len, frames_acc, [{:sync_error, 0xE5} | errors_acc], false)
+  end
+
+  defp do_extract_stream(
+         <<0x10, rest::binary>> = buf,
+         addr_len,
+         frames_acc,
+         errors_acc,
+         allow_e5?
+       ) do
+    needed = 3 + addr_len
+
+    if byte_size(rest) < needed do
+      {Enum.reverse(frames_acc), Enum.reverse(errors_acc), buf}
+    else
+      <<frame_tail::binary-size(^needed), after_frame::binary>> = rest
+
+      case decode(<<0x10, frame_tail::binary>>, addr_len) do
+        {:ok, frame} ->
+          do_extract_stream(after_frame, addr_len, [frame | frames_acc], errors_acc, allow_e5?)
+
+        {:error, reason} ->
+          # Resync by advancing 1 byte so an overlapping valid frame is not swallowed
+          do_extract_stream(rest, addr_len, frames_acc, [reason | errors_acc], allow_e5?)
+      end
+    end
+  end
+
+  defp do_extract_stream(<<0x68>> = buf, _addr_len, frames_acc, errors_acc, _allow_e5?) do
+    {Enum.reverse(frames_acc), Enum.reverse(errors_acc), buf}
+  end
+
+  defp do_extract_stream(<<0x68, _l1::8>> = buf, _addr_len, frames_acc, errors_acc, _allow_e5?) do
+    {Enum.reverse(frames_acc), Enum.reverse(errors_acc), buf}
+  end
+
+  defp do_extract_stream(
+         <<0x68, _l1::8, _l2::8>> = buf,
+         _addr_len,
+         frames_acc,
+         errors_acc,
+         _allow_e5?
+       ) do
+    {Enum.reverse(frames_acc), Enum.reverse(errors_acc), buf}
+  end
+
+  defp do_extract_stream(
+         <<0x68, l1::8, l2::8, start2::8, rest::binary>> = buf,
+         addr_len,
+         frames_acc,
+         errors_acc,
+         allow_e5?
+       ) do
+    cond do
+      l1 != l2 or start2 != 0x68 or l1 < 1 + addr_len ->
+        # Resync by advancing 1 byte past the invalid 0x68 start
+        next = <<l1, l2, start2, rest::binary>>
+
+        do_extract_stream(
+          next,
+          addr_len,
+          frames_acc,
+          [:invalid_variable_frame_header | errors_acc],
+          allow_e5?
+        )
+
+      byte_size(rest) < l1 + 2 ->
+        {Enum.reverse(frames_acc), Enum.reverse(errors_acc), buf}
+
+      true ->
+        needed = l1 + 2
+        <<frame_tail::binary-size(^needed), after_frame::binary>> = rest
+
+        case decode(<<0x68, l1::8, l2::8, 0x68, frame_tail::binary>>, addr_len) do
+          {:ok, frame} ->
+            do_extract_stream(after_frame, addr_len, [frame | frames_acc], errors_acc, allow_e5?)
+
+          {:error, reason} ->
+            # Resync by advancing 1 byte past the leading 0x68
+            next = <<l1, l2, start2, rest::binary>>
+            do_extract_stream(next, addr_len, frames_acc, [reason | errors_acc], allow_e5?)
+        end
+    end
+  end
+
+  defp do_extract_stream(
+         <<bad_byte::8, rest::binary>>,
+         addr_len,
+         frames_acc,
+         errors_acc,
+         allow_e5?
+       ) do
+    do_extract_stream(
+      rest,
+      addr_len,
+      frames_acc,
+      [{:sync_error, bad_byte} | errors_acc],
+      allow_e5?
+    )
+  end
 end

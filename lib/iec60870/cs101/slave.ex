@@ -48,6 +48,7 @@ defmodule IEC60870.CS101.Slave do
     other_station_address: 0,
     dir: false,
     recv_buffer: <<>>,
+    recv_buffer_updated_at: nil,
     link_states: %{},
     tick_interval_ms: 20
   ]
@@ -400,7 +401,14 @@ defmodule IEC60870.CS101.Slave do
   def handle_info(:reopen_uart, %{managed_transport?: true, transport: nil} = state) do
     case Transport.UART.open(state.tty, Keyword.put(state.uart_opts, :role, :slave)) do
       {:ok, transport} ->
-        {:noreply, %{state | transport: transport, reopen_ref: nil}}
+        {:noreply,
+         %{
+           state
+           | transport: transport,
+             reopen_ref: nil,
+             recv_buffer: <<>>,
+             recv_buffer_updated_at: nil
+         }}
 
       {:error, _reason} ->
         ref = Process.send_after(self(), :reopen_uart, state.uart_reopen_ms)
@@ -539,31 +547,85 @@ defmodule IEC60870.CS101.Slave do
     end
 
     buf = state.recv_buffer <> data
+    now = now_ms()
+    {frames, errors, rest} = Frame.extract_stream(buf, state.ll_params.address_length)
 
-    case Frame.extract_frames(buf, state.ll_params.address_length) do
-      {:ok, frames, rest} ->
-        state1 = Enum.reduce(frames, %{state | recv_buffer: rest}, &process_frame(&2, &1))
-        step_link_layer(state1)
+    emit_frame_decode_errors(state, errors, byte_size(buf))
 
-      {:error, reason, rest} ->
-        Telemetry.execute(
-          [:iec60870, :cs101, :decode_error],
-          %{count: 1, byte_count: byte_size(buf)},
-          %{
-            protocol: :cs101,
-            role: :slave,
-            direction: :received,
-            pid: self(),
-            address: state.link_address,
-            transport: elem(state.transport, 0),
-            stage: :frame_decode,
-            reason: reason
-          }
-        )
+    state0 = %{
+      state
+      | recv_buffer: rest,
+        recv_buffer_updated_at: if(rest == <<>>, do: nil, else: now)
+    }
 
-        %{state | recv_buffer: rest}
+    if frames != [] do
+      state1 = Enum.reduce(frames, state0, &process_frame(&2, &1))
+      step_link_layer(state1)
+    else
+      state0
     end
   end
+
+  defp emit_frame_decode_errors(_state, [], _byte_count), do: :ok
+
+  defp emit_frame_decode_errors(state, errors, byte_count) do
+    transport_mod = if state.transport, do: elem(state.transport, 0), else: nil
+
+    Enum.each(errors, fn reason ->
+      Telemetry.execute(
+        [:iec60870, :cs101, :decode_error],
+        %{count: 1, byte_count: byte_count},
+        %{
+          protocol: :cs101,
+          role: :slave,
+          direction: :received,
+          pid: self(),
+          address: state.link_address,
+          transport: transport_mod,
+          stage: :frame_decode,
+          reason: reason
+        }
+      )
+    end)
+  end
+
+  defp maybe_recover_stale_buffer(%{recv_buffer: <<>>} = state, _now), do: state
+
+  defp maybe_recover_stale_buffer(state, now) do
+    stale_due? =
+      ack_timeout_imminent?(state, now) or
+        (state.recv_buffer_updated_at != nil and
+           now - state.recv_buffer_updated_at > state.ll_params.timeout_for_ack)
+
+    if stale_due? do
+      buf = state.recv_buffer
+
+      {frames, errors, rest} =
+        Frame.recover_stale_buffer(
+          buf,
+          state.ll_params.address_length,
+          state.ll_params.use_single_char_ack
+        )
+
+      emit_frame_decode_errors(state, errors, byte_size(buf))
+
+      state0 = %{
+        state
+        | recv_buffer: rest,
+          recv_buffer_updated_at: if(rest == <<>>, do: nil, else: now)
+      }
+
+      Enum.reduce(frames, state0, &process_frame(&2, &1))
+    else
+      state
+    end
+  end
+
+  defp ack_timeout_imminent?(%{mode: :balanced, link_layer: bll}, now) do
+    bll.waiting_for_response and now - bll.last_send_time > bll.ll_params.timeout_for_ack
+  end
+
+  defp ack_timeout_imminent?(%{mode: :unbalanced}, _now), do: false
 
   defp process_frame(%{mode: :unbalanced} = state, frame) do
     now = now_ms()
@@ -660,6 +722,7 @@ defmodule IEC60870.CS101.Slave do
 
   defp step_link_layer(%{mode: :unbalanced} = state) do
     now = now_ms()
+    state = maybe_recover_stale_buffer(state, now)
     {sll, state_changes} = SecondaryUnbalanced.check_idle_timeout(state.link_layer, now)
     state = %{state | link_layer: sll}
     notify_link_states(state, state_changes)
@@ -667,6 +730,7 @@ defmodule IEC60870.CS101.Slave do
 
   defp step_link_layer(%{mode: :balanced} = state) do
     now = now_ms()
+    state = maybe_recover_stale_buffer(state, now)
 
     pop_fun = fn st ->
       case pop_encoded_from_queue(st, :class_1_queue) do

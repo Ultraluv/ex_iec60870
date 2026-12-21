@@ -15,7 +15,7 @@ A pure Elixir implementation of IEC 60870-5-101 and IEC 60870-5-104 (Master & Sl
   - Master connection (`IEC60870.CS104.Connection`) with $k/w$ sliding window, $T0 \sim T3$ timers.
   - Slave server (`IEC60870.CS104.Slave`) with 3 redundancy modes and priority queues.
 - **IEC 60870-5-101 (FT 1.2 Serial / Virtual Bus)**:
-  - FT 1.2 framing (variable, fixed, and single-byte ACK `0xE5`).
+  - FT 1.2 framing (variable, fixed, and single-byte ACK `0xE5`) with continuous byte-by-byte stream resynchronization and stale incomplete-frame recovery.
   - Balanced and Unbalanced Primary/Secondary link-layer state machines (`FCB/FCV`, `ACD/DFC`).
   - Master (`IEC60870.CS101.Master`) & Slave (`IEC60870.CS101.Slave`) GenServers with explicit per-command `slave_address` targeting and optional built-in unbalanced polling (`auto_poll_ms`).
   - Modular transport: in-memory `VirtualBus` and built-in managed `Circuits.UART` serial lifecycle (`tty:` + `uart_opts:` with automatic close/stop on terminate and I/O error handling).
@@ -31,7 +31,7 @@ Add `ex_iec60870` to your `mix.exs`:
 ```elixir
 def deps do
   [
-    {:ex_iec60870, "~> 0.1.12"}
+    {:ex_iec60870, "~> 0.1.13"}
   ]
 end
 ```
@@ -214,9 +214,10 @@ Run the test suite:
 mix test --warnings-as-errors
 ```
 
-Run the protocol decoder fuzzer:
+Run the protocol decoder fuzzer and CS101 stream delay-replay harness:
 ```bash
 mix run fuzz/fuzz_decoders.exs 1000
+MIX_ENV=test mix run fuzz/cs101_delay_replay.exs 101 500
 ```
 
 Generate HTML and offline markdown documentation:

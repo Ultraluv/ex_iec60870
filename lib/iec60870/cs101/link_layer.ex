@@ -60,7 +60,8 @@ defmodule IEC60870.CS101.LinkLayer do
     def handle_frame(%__MODULE__{} = ll, frame, app_state, callbacks, now_ms) do
       case frame do
         :single_char_ack ->
-          set_state(ll, :error, app_state, [])
+          # 0xE5 on an unbalanced bus is a secondary reply (another slave or local RS-485 echo); ignore.
+          {ll, app_state, [], []}
 
         {frame_kind, ctrl, addr} when frame_kind == :fixed_frame ->
           process_addressed_frame(ll, ctrl, addr, nil, app_state, callbacks, now_ms)
@@ -82,17 +83,19 @@ defmodule IEC60870.CS101.LinkLayer do
 
     defp process_addressed_frame(ll, ctrl, addr, user_data, app_state, callbacks, now_ms) do
       is_bcast = LinkLayer.is_broadcast?(ll.ll_params, addr)
+      addr_matches? = ll.ll_params.address_length == 0 or addr == ll.address
 
       cond do
+        not ctrl.prm ->
+          # Secondary response on a shared bus or half-duplex RS-485 echo -> ignore without error
+          {ll, app_state, [], []}
+
         is_bcast and ctrl.fc != Frame.fc_user_data_no_reply() ->
           set_state(%{ll | last_received_msg: now_ms}, :error, app_state, [])
 
-        not is_bcast and addr != ll.address ->
+        not is_bcast and not addr_matches? ->
           # Frame for another slave on the multidrop bus -> ignore
           {ll, app_state, [], []}
-
-        not ctrl.prm ->
-          set_state(%{ll | last_received_msg: now_ms}, :error, app_state, [])
 
         true ->
           {ll1, changes} = update_link_state(%{ll | last_received_msg: now_ms}, :available)
@@ -840,6 +843,10 @@ defmodule IEC60870.CS101.LinkLayer do
         nil ->
           {pll, [], []}
 
+        %SlaveConn{waiting_for_response: false} ->
+          # Late or unsolicited secondary frame when master is not waiting for this slave -> ignore
+          {pll, [], []}
+
         sc ->
           {sc1, events, changes, _immediate_frames} =
             process_slave_msg(sc, ctrl, user_data, now_ms)
@@ -1216,27 +1223,58 @@ defmodule IEC60870.CS101.LinkLayer do
     Returns `{updated_bll, updated_app_state, frames_to_send, state_changes}`.
     """
     def handle_frame(%__MODULE__{} = bll, frame, app_state, callbacks, now_ms) do
-      bll = %{bll | last_received_msg: now_ms}
-
       case frame do
         :single_char_ack ->
+          bll = %{bll | last_received_msg: now_ms}
           {bll1, changes} = handle_primary_ack(bll, now_ms)
           {bll1, app_state, [], changes}
 
-        {:fixed_frame, %{prm: true} = ctrl, _addr} ->
-          handle_secondary_message(bll, ctrl, nil, app_state, callbacks)
+        {:fixed_frame, %{prm: true} = ctrl, addr} ->
+          if valid_incoming_frame?(bll, ctrl, addr) do
+            bll = %{bll | last_received_msg: now_ms}
+            handle_secondary_message(bll, ctrl, nil, app_state, callbacks)
+          else
+            {bll, app_state, [], []}
+          end
 
-        {:variable_frame, %{prm: true} = ctrl, _addr, user_data} ->
-          handle_secondary_message(bll, ctrl, user_data, app_state, callbacks)
+        {:variable_frame, %{prm: true} = ctrl, addr, user_data} ->
+          if valid_incoming_frame?(bll, ctrl, addr) do
+            bll = %{bll | last_received_msg: now_ms}
+            handle_secondary_message(bll, ctrl, user_data, app_state, callbacks)
+          else
+            {bll, app_state, [], []}
+          end
 
-        {:fixed_frame, %{prm: false} = ctrl, _addr} ->
-          {bll1, frames, changes} = handle_primary_message(bll, ctrl, now_ms)
-          {bll1, app_state, frames, changes}
+        {:fixed_frame, %{prm: false} = ctrl, addr} ->
+          if valid_incoming_frame?(bll, ctrl, addr) do
+            bll = %{bll | last_received_msg: now_ms}
+            {bll1, frames, changes} = handle_primary_message(bll, ctrl, now_ms)
+            {bll1, app_state, frames, changes}
+          else
+            {bll, app_state, [], []}
+          end
 
-        {:variable_frame, %{prm: false} = ctrl, _addr, _user_data} ->
-          {bll1, frames, changes} = handle_primary_message(bll, ctrl, now_ms)
-          {bll1, app_state, frames, changes}
+        {:variable_frame, %{prm: false} = ctrl, addr, _user_data} ->
+          if valid_incoming_frame?(bll, ctrl, addr) do
+            bll = %{bll | last_received_msg: now_ms}
+            {bll1, frames, changes} = handle_primary_message(bll, ctrl, now_ms)
+            {bll1, app_state, frames, changes}
+          else
+            {bll, app_state, [], []}
+          end
       end
+    end
+
+    defp valid_incoming_frame?(%__MODULE__{} = bll, ctrl, addr) do
+      dir_ok? = ctrl.dir == not bll.dir
+
+      addr_ok? =
+        bll.ll_params.address_length == 0 or
+          addr == bll.address or
+          (ctrl.prm and ctrl.fc == Frame.fc_user_data_no_reply() and
+             IEC60870.CS101.LinkLayer.is_broadcast?(bll.ll_params, addr))
+
+      dir_ok? and addr_ok?
     end
 
     @doc """

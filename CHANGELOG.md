@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.13
+
+### Fixed
+- **CS101 Streaming FT 1.2 Resynchronization & Stale Buffer Recovery**:
+  - Added `IEC60870.CS101.Frame.extract_stream/2` for continuous byte-by-byte resynchronization on invalid start bytes, malformed `0x68` headers, and bad checksums without swallowing overlapping or trailing valid frames.
+  - Added `IEC60870.CS101.Frame.recover_stale_buffer/3` and wired stale incomplete-frame recovery into `IEC60870.CS101.Master` and `IEC60870.CS101.Slave` before `timeout_for_ack` retransmission (while preserving valid split variable frames containing embedded ACKs/`0xE5` and respecting `use_single_char_ack: false`).
+  - Cleared `recv_buffer` on managed UART reopen.
+- **CS101 Balanced & Unbalanced Frame Validation**:
+  - Validated link address and peer `DIR` bit (`ctrl.dir == not bll.dir`) in CS101 balanced `handle_frame/5` before updating `last_received_msg` or mutating link state.
+  - Ignored late/unsolicited secondary frames when `PrimaryUnbalanced` is not waiting for a response, preventing spurious `:error` link resets.
+  - Ignored shared-bus `0xE5` and `PRM=0` echo frames on `SecondaryUnbalanced` without entering `:error`, and added `address_length: 0` handling.
+
+### Added
+- Added `fuzz/cs101_delay_replay.exs` for CS101 stream fragmentation, noise, delayed ACK, and masked-frame replay verification.
+
 ## 0.1.12
 
 ### Security & Reliability

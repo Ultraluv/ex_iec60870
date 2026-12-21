@@ -241,8 +241,8 @@ defmodule IEC60870.CS101Test do
       handle_user_data: fn list, data -> list ++ [data] end
     }
 
-    # 1. First frame with FCB = true (matches expected)
-    ctrl1 = %{fc: 3, fcb_or_acd: true, fcv_or_dfc: true, prm: true, dir: false}
+    # 1. First frame from Master (dir: true) with FCB = true (matches expected)
+    ctrl1 = %{fc: 3, fcb_or_acd: true, fcv_or_dfc: true, prm: true, dir: true}
     frame1 = {:variable_frame, ctrl1, 1, "packet_1"}
 
     {bll, app_state, replies, _changes} =
@@ -908,5 +908,250 @@ defmodule IEC60870.CS101Test do
     assert m_diff_state.link_layer.address == 0
     assert m_diff_state.link_layer.other_station_address == 7
     Master.stop(master_diff)
+  end
+
+  test "Frame.extract_stream/2 resynchronizes byte-by-byte without swallowing overlapping or trailing frames" do
+    alias IEC60870.CS101.Frame
+
+    ctrl = %{dir: false, prm: true, fcb_or_acd: false, fcv_or_dfc: false, fc: 9}
+    {:ok, good} = Frame.encode({:fixed_frame, ctrl, 1}, 2)
+    {:ok, good_decoded} = Frame.decode(good, 2)
+
+    # Leading noise
+    assert {[^good_decoded], [{:sync_error, 0xFF}], <<>>} =
+             Frame.extract_stream(<<0xFF>> <> good, 2)
+
+    # Corrupted fixed frame (bad checksum) + valid frame
+    {head, <<cs, 0x16>>} = :erlang.split_binary(good, byte_size(good) - 2)
+    bad = head <> <<Bitwise.bxor(cs, 1), 0x16>>
+    {frames, errors, rest} = Frame.extract_stream(bad <> good, 2)
+    assert frames == [good_decoded]
+    assert errors != []
+    assert rest == <<>>
+
+    # Overlapping 0x10 start byte before valid frame
+    {frames, errors, rest} = Frame.extract_stream(<<0x10, 0x00>> <> good, 2)
+    assert frames == [good_decoded]
+    assert errors != []
+    assert rest == <<>>
+
+    # Mid-noise between two valid frames
+    {frames, errors, rest} = Frame.extract_stream(good <> <<0xFF>> <> good, 2)
+    assert frames == [good_decoded, good_decoded]
+    assert errors == [{:sync_error, 0xFF}]
+    assert rest == <<>>
+
+    # Invalid variable frame header before valid frame
+    {frames, errors, rest} = Frame.extract_stream(<<0x68, 3, 4, 0x68>> <> good, 2)
+    assert frames == [good_decoded]
+    assert errors != []
+    assert rest == <<>>
+
+    # Valid incomplete variable frame containing embedded ACK and 0xE5 must stay buffered
+    ack = Base.decode16!("100001000116")
+    payload = <<9, 2, 3, 0, 1, 0>> <> ack <> <<0xE5, 0, 0, 0x10, 0x68, 0>>
+    var_ctrl = %{dir: false, prm: true, fcb_or_acd: true, fcv_or_dfc: true, fc: 3}
+    {:ok, full_var} = Frame.encode({:variable_frame, var_ctrl, 1, payload}, 2)
+    partial = binary_part(full_var, 0, byte_size(full_var) - 1)
+    assert {[], [], ^partial} = Frame.extract_stream(partial, 2)
+  end
+
+  test "Frame.recover_stale_buffer/3 recovers masked frames and respects single-char ACK policy" do
+    alias IEC60870.CS101.Frame
+
+    ack = Base.decode16!("100001000116")
+    {:ok, ack_decoded} = Frame.decode(ack, 2)
+    stale = Base.decode16!("68505068")
+
+    # Recovers fixed ACK hidden behind stale 0x68 header
+    {frames, errors, rest} = Frame.recover_stale_buffer(stale <> ack, 2, false)
+    assert frames == [ack_decoded]
+    assert errors != []
+    assert rest == <<>>
+
+    # When single-char ACK is disabled, bare 0xE5 inside stale buffer is not promoted to ACK
+    {frames_e5, errors_e5, rest_e5} = Frame.recover_stale_buffer(stale <> <<0xE5>>, 2, false)
+    assert frames_e5 == []
+    assert errors_e5 != []
+    assert rest_e5 == <<>>
+  end
+
+  test "Balanced.handle_frame/5 rejects wrong address and wrong direction without mutating state" do
+    alias IEC60870.CS101.Frame
+    alias IEC60870.CS101.LinkLayer.Balanced
+    alias IEC60870.LinkLayerParameters
+
+    ll_params = %LinkLayerParameters{
+      address_length: 2,
+      use_single_char_ack: false,
+      timeout_for_ack: 1000,
+      timeout_repeat: 3000
+    }
+
+    bll = %{
+      Balanced.new(1, 1, true, ll_params)
+      | state: :available,
+        primary_state: :pll_link_layers_available,
+        last_received_msg: 500
+    }
+
+    pop = fn
+      [h | t] -> {h, t}
+      [] -> {nil, []}
+    end
+
+    {waiting, _q, [_sent], _} = Balanced.run(bll, [<<1, 2, 3>>], pop, 1000)
+    assert waiting.waiting_for_response == true
+    assert waiting.last_sent_asdu_bin == <<1, 2, 3>>
+
+    # Wrong link address (addr 2 instead of 1)
+    {:ok, wrong_addr_ack} = Frame.decode(Base.decode16!("100002000216"), 2)
+    {after_wrong_addr, _, [], []} = Balanced.handle_frame(waiting, wrong_addr_ack, [], %{}, 1100)
+    assert after_wrong_addr.waiting_for_response == true
+    assert after_wrong_addr.last_sent_asdu_bin == <<1, 2, 3>>
+    assert after_wrong_addr.last_received_msg == 500
+
+    # Wrong direction (DIR=1 same as local Master)
+    {:ok, wrong_dir_ack} = Frame.decode(Base.decode16!("108001008116"), 2)
+    {after_wrong_dir, _, [], []} = Balanced.handle_frame(waiting, wrong_dir_ack, [], %{}, 1150)
+    assert after_wrong_dir.waiting_for_response == true
+    assert after_wrong_dir.last_sent_asdu_bin == <<1, 2, 3>>
+    assert after_wrong_dir.last_received_msg == 500
+
+    # Valid ACK (addr 1, DIR=0)
+    {:ok, valid_ack} = Frame.decode(Base.decode16!("100001000116"), 2)
+    {after_valid, _, [], []} = Balanced.handle_frame(waiting, valid_ack, [], %{}, 1200)
+    assert after_valid.waiting_for_response == false
+    assert after_valid.last_sent_asdu_bin == nil
+    assert after_valid.last_received_msg == 1200
+  end
+
+  test "Unbalanced mode ignores late responses when idle, ignores bus 0xE5/PRM=0 echo, and supports address_length: 0" do
+    alias IEC60870.CS101.Frame
+    alias IEC60870.CS101.LinkLayer.{PrimaryUnbalanced, SecondaryUnbalanced}
+    alias IEC60870.LinkLayerParameters
+
+    ll_params = %LinkLayerParameters{address_length: 2, use_single_char_ack: false}
+
+    # 1. PrimaryUnbalanced: late FC=8 / FC=9 / FC=11 when not waiting_for_response must not drop link to :error
+    pll = PrimaryUnbalanced.new(ll_params) |> PrimaryUnbalanced.add_slave(1)
+    sc = %{pll.slaves[1] | state: :available, primary_state: :pll_link_layers_available}
+    pll = %{pll | slaves: %{1 => sc}}
+
+    late_fc8 = {:variable_frame, Frame.decode_control(8), 1, <<1, 2, 3>>}
+    {pll_after, events, changes} = PrimaryUnbalanced.handle_frame(pll, late_fc8, 3430)
+    assert pll_after.slaves[1].state == :available
+    assert pll_after.slaves[1].primary_state == :pll_link_layers_available
+    assert events == []
+    assert changes == []
+
+    # 2. SecondaryUnbalanced: 0xE5 and PRM=0 frames (other slaves / RS-485 echo) must be ignored without :error
+    sll = %{SecondaryUnbalanced.new(1, ll_params) | state: :available, last_received_msg: 100}
+
+    callbacks = %{
+      is_class_1_available: fn _ -> false end,
+      pop_class_1_data: fn st -> {nil, st} end,
+      pop_class_2_data: fn st -> {nil, st} end,
+      handle_user_data: fn st, _bin, _bcast -> st end,
+      reset_cu_received: fn st, _only_fcb -> st end
+    }
+
+    {sll_e5, _, [], []} =
+      SecondaryUnbalanced.handle_frame(sll, :single_char_ack, %{}, callbacks, 200)
+
+    assert sll_e5.state == :available
+    assert sll_e5.last_received_msg == 100
+
+    echo_reply =
+      {:fixed_frame, %{dir: false, prm: false, fcb_or_acd: false, fcv_or_dfc: false, fc: 0}, 1}
+
+    {sll_echo, _, [], []} = SecondaryUnbalanced.handle_frame(sll, echo_reply, %{}, callbacks, 250)
+    assert sll_echo.state == :available
+    assert sll_echo.last_received_msg == 100
+
+    # 3. SecondaryUnbalanced with address_length: 0 accepts frames with decoded addr 0 even if link_address is 1
+    ll_params_0 = %LinkLayerParameters{address_length: 0, use_single_char_ack: false}
+    sll0 = SecondaryUnbalanced.new(1, ll_params_0)
+
+    req_status =
+      {:fixed_frame, %{dir: false, prm: true, fcb_or_acd: false, fcv_or_dfc: false, fc: 9}, 0}
+
+    {sll0_after, _, replies, _changes} =
+      SecondaryUnbalanced.handle_frame(sll0, req_status, %{}, callbacks, 300)
+
+    assert sll0_after.state == :available
+    assert [{:fixed_frame, %{prm: false, fc: 11}, 1}] = replies
+  end
+
+  test "CS101 Master recovers masked ACK before retransmit while preserving split variable frames with embedded ACK" do
+    alias IEC60870.CS101.{Frame, Master}
+    alias IEC60870.LinkLayerParameters
+
+    defmodule FastLoopback101 do
+      @behaviour IEC60870.CS101.Transport
+      def send_data(owner, bytes) do
+        send(owner, {:fast_tx, self(), bytes})
+        :ok
+      end
+
+      def close(_), do: :ok
+    end
+
+    ll = %LinkLayerParameters{
+      address_length: 2,
+      use_single_char_ack: false,
+      timeout_for_ack: 120,
+      timeout_repeat: 400,
+      timeout_link_state: 1000
+    }
+
+    ack = Base.decode16!("100001000116")
+    stale = Base.decode16!("68505068")
+
+    # 1. Masked ACK behind stale 0x68 header is recovered before retransmission
+    {:ok, master} =
+      Master.start_link(
+        transport: {FastLoopback101, self()},
+        mode: :balanced,
+        ll_params: ll,
+        tick_interval_ms: 10
+      )
+
+    on_exit(fn -> if Process.alive?(master), do: Master.stop(master) end)
+
+    assert_receive {:fast_tx, ^master, _fc9}, 500
+    send(master, {:circuits_uart, "memory", Base.decode16!("100B01000C16")})
+    assert_receive {:fast_tx, ^master, _fc0}, 500
+    send(master, {:circuits_uart, "memory", ack})
+    _ = :sys.get_state(master)
+
+    assert :ok = Master.send_interrogation_command(master, :activation, 1, 20)
+    assert_receive {:fast_tx, ^master, orig_ic}, 500
+
+    # Deliver stale 0x68 header + valid ACK right after sending command
+    send(master, {:circuits_uart, "memory", stale <> ack})
+    Process.sleep(180)
+
+    state = :sys.get_state(master)
+    assert state.link_layer.primary_state == :pll_link_layers_available
+    assert state.recv_buffer == <<>>
+    refute_received {:fast_tx, ^master, ^orig_ic}
+
+    # 2. Split valid variable frame containing embedded ACK and 0xE5 must not leak inner frames
+    payload = <<9, 2, 3, 0, 1, 0>> <> ack <> <<0xE5, 0, 0, 0x10, 0x68, 0>>
+    var_ctrl = %{dir: false, prm: true, fcb_or_acd: true, fcv_or_dfc: true, fc: 3}
+    {:ok, full_var} = Frame.encode({:variable_frame, var_ctrl, 1, payload}, 2)
+    {part1, part2} = :erlang.split_binary(full_var, byte_size(full_var) - 3)
+
+    send(master, {:circuits_uart, "memory", part1})
+    mid_state = :sys.get_state(master)
+    assert mid_state.recv_buffer == part1
+    refute_received {:fast_tx, ^master, _}
+
+    send(master, {:circuits_uart, "memory", part2})
+    end_state = :sys.get_state(master)
+    assert end_state.recv_buffer == <<>>
+    assert_receive {:fast_tx, ^master, reply_ack}, 500
+    assert reply_ack == Base.decode16!("108001008116")
   end
 end
